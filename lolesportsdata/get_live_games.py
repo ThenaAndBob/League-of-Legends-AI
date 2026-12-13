@@ -1,3 +1,4 @@
+import os
 import re
 import requests
 import json
@@ -1066,5 +1067,5 @@ if __name__ == "__main__":
 
     for (count, game) in enumerate(bob.get_live_game_jsons()):
         print(f"{count}: {game['team1_blue']} vs {game['team2_red']}")
-        with open("/Users/gig/Documents/Code/LOL_AI/user_input/" + str(count) + ".json", "w") as f:
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "user_input", str(count) + ".json"), "w", encoding="utf-8") as f:
             json.dump(game, f, indent=4)

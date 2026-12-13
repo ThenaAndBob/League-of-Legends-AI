@@ -84,7 +84,7 @@ class Formatting:
         self.vectorise("all.csv", to_count)
 
     def decide_IO(self):
-        with open(self.vectorised[0], "r") as f:
+        with open(self.vectorised[0], "r", newline="", encoding="utf-8") as f:
             print("reading " + self.vectorised[0])
             reader = csv.reader(f)
             labels_bad = self.linIndex(reader, 0)
@@ -109,7 +109,7 @@ class Formatting:
             
     def checkFormat(self):
         for file in self.files:
-            with open(file, "r") as f:
+            with open(file, "r", newline="", encoding="utf-8") as f:
                 reader = csv.reader(f)
                 data_points = self.linIndex(reader, 0)
                 if not (data_points == self.correct_format):
@@ -118,7 +118,7 @@ class Formatting:
                     print(file + " is correct")
 
     def decide_useful(self):
-        with open('lec.csv', 'r', newline='') as f:
+        with open('lec.csv', 'r', newline='', encoding='utf-8') as f:
             reader = csv.reader(f)
             data_points = self.linIndex(reader, 0)
 
@@ -163,7 +163,7 @@ class Formatting:
         game = []
         player = []
 
-        with open("classified.txt", "r") as f:
+        with open("classified.txt", "r", encoding="utf-8") as f:
             for line in f.readlines():
                 x = line.strip()[-1]
                 if x == "a":
@@ -177,9 +177,9 @@ class Formatting:
         print(player)
 
     def intoOneLine(self, file):
-        with open("oneLine_data/" + self.get_file_name(file), "w", newline="") as fw:
+        with open("oneLine_data/" + self.get_file_name(file), "w", newline="", encoding="utf-8") as fw:
             print("writing to oneLine_" + file)
-            with open(file, "r") as f:
+            with open(file, "r", newline="", encoding="utf-8") as f:
                 print("reading from " + file)
                 reader = csv.reader(f)
                 writer = csv.writer(fw)
@@ -230,7 +230,7 @@ class Formatting:
     def get_mapping(self, file): # In oneLine csv, index to name and vice versa
         print("getting mapping for " + file)
         mapping = {}
-        with open(file, "r") as f:
+        with open(file, "r", newline="", encoding="utf-8") as f:
             reader = csv.reader(f)
             names = self.linIndex(reader, 0)
             for (index, name) in enumerate(names):
@@ -244,7 +244,7 @@ class Formatting:
 
     def unique(self, file, col_names):
         names = set({})
-        with open(file, "r") as f:
+        with open(file, "r", newline="", encoding="utf-8") as f:
             reader = csv.reader(f)
             next(reader)
             indeces = []
@@ -280,8 +280,8 @@ class Formatting:
             read_file = file + ".csv"
             file = "correct_types/all.csv"
 
-        with open(write_file, "w") as fw:
-            with open(read_file, "r") as f:
+        with open(write_file, "w", newline="", encoding="utf-8") as fw:
+            with open(read_file, "r", newline="", encoding="utf-8") as f:
                 print("writing to " + write_file)
                 print("reading from " + read_file)
                 reader = csv.reader(f)
@@ -320,8 +320,8 @@ class Formatting:
         writeFile = "prev_data/" + self.get_file_name(file)
         readFile = "oneLine_data/" + self.get_file_name(file)
 
-        with open(writeFile, "w") as fw:
-            with open(readFile, "r") as f:
+        with open(writeFile, "w", newline="", encoding="utf-8") as fw:
+            with open(readFile, "r", newline="", encoding="utf-8") as f:
                 print("writing to " + writeFile)
                 print("reading from " + readFile)
                 reader = csv.reader(f)
@@ -355,13 +355,13 @@ class Formatting:
                     writer.writerow(new_row)
 
     def combineAll(self): 
-        with open("oneLine_data/all.csv", "w") as fw:
+        with open("oneLine_data/all.csv", "w", newline="", encoding="utf-8") as fw:
             print("writing to oneLine_data/all.csv")
             writer = csv.writer(fw)
             first = True
             for file in self.one_line_files:
                 print("reading from " + file)
-                with open(file, "r") as f:
+                with open(file, "r", newline="", encoding="utf-8") as f:
                     reader = csv.reader(f)
                     for (index, row) in enumerate(reader):
                         if index != 0:
@@ -371,7 +371,7 @@ class Formatting:
                             first = False
 
     def get_file_name(self, filename):
-        return filename.split("/")[-1]
+        return os.path.basename(filename)
 
     def format(self, file):
         # Make everything a float/int
@@ -387,8 +387,8 @@ class Formatting:
 
         label_index_mapping = self.get_mapping(read_file)
 
-        with open(write_file, "w") as fw:
-            with open(read_file, "r") as f:
+        with open(write_file, "w", newline="", encoding="utf-8") as fw:
+            with open(read_file, "r", newline="", encoding="utf-8") as f:
                 print("writing to  " + write_file)
                 print("reading from " + read_file)
                 reader = csv.reader(f)

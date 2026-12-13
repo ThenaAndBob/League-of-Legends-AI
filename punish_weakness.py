@@ -34,8 +34,12 @@ def punish_weakness(probabilities, real, indices):
     # certain correct AND stomp
     confidence = torch.abs(probabilities - 0.5)
 
+    # BUG FIX (2026-12-13): game_length_column[indices] has shape (batch,) but
+    # probabilities has shape (batch, 1), so they broadcast into a (batch, batch)
+    # grid: game i's punishment was computed with every game j's length and then
+    # averaged. unsqueeze(1) makes it (batch, 1) so each game uses its own length.
     gamelength = (
-        game_length_column[indices] - 3
+        game_length_column[indices].unsqueeze(1) - 3
     )
 
     # Smooth measure of whether the prediction is correct.
@@ -103,11 +107,25 @@ patch_index = bob.get_mapping(file)["patch"][0]
 game_length_index = bob.get_mapping(file)["gamelength_sec"][0]
 
 
+# BUG FIX (2026-12-13): game length was read from the wrong column.
+# get_mapping(file) gives positions in the CSV, but X has the ignored columns
+# (ai.py's TIME_CATEGORIES[1] + [2] + DRAFT_LABELS, which include winner and
+# gamelength_sec) removed, so X[:, 1610] was CSV column 1612 = 'team1_last5'
+# (values -5..5), not game length. gamelength_sec is not in X at all, so it is
+# now read straight from the CSV (same rows, same order as X) and the same
+# corrupt-data mask is applied.
+# Units: tens of minutes (gamelength_sec / 600), so the "- 3" in
+# punish_weakness() means 30 minutes. Change GAME_LENGTH_UNIT_SECONDS if you
+# meant a different unit.
+GAME_LENGTH_UNIT_SECONDS = 600
 game_length_column = []
-for row in X:
-    game_length_column.append(int(row[game_length_index]))
+with open(file, "r", newline="", encoding="utf-8") as f:
+    reader = csv.reader(f)
+    next(reader)
+    for row in reader:
+        game_length_column.append(convert(row[game_length_index]) / GAME_LENGTH_UNIT_SECONDS)
 
-game_length_column = torch.tensor(game_length_column, dtype=torch.float32)
+game_length_column = torch.tensor(game_length_column, dtype=torch.float32)[mask]
 print("got game lengths")
 #bob.get_mapping(file)[""]
 
@@ -237,7 +255,9 @@ for epoch in range(epochs):
 
         loss = criterion(logits, y_batch).squeeze()
         loss = lossScalingFunc(loss, x_batch[:, patch_index])
-        loss = loss + punish_weakness(torch.sigmoid(logits), y_batch, indices)
+        # BUG FIX (2026-12-13): punish_weakness returns (batch, 1) and loss is (batch,);
+        # adding them unsqueezed broadcasts to (batch, batch). squeeze(1) keeps one value per game.
+        loss = loss + punish_weakness(torch.sigmoid(logits), y_batch, indices).squeeze(1)
         loss = loss.mean()
 
         loss.backward()
@@ -275,9 +295,12 @@ for epoch in range(epochs):
     with torch.no_grad():
         for x_batch, y_batch, indices in test_loader:
             logits = model(x_batch)
-            loss = criterion(logits, y_batch)
+            # BUG FIX (2026-12-13): same broadcasting problem in the test loss. criterion gives
+            # (batch, 1) and the patch weights are (batch,), so lossScalingFunc made (batch, batch).
+            # squeeze(1) here and below keeps one value per game, matching the training loss.
+            loss = criterion(logits, y_batch).squeeze(1)
             loss = lossScalingFunc(loss, x_batch[:, patch_index])
-            loss = loss + punish_weakness(torch.sigmoid(logits), y_batch, indices)
+            loss = loss + punish_weakness(torch.sigmoid(logits), y_batch, indices).squeeze(1)
             loss = loss.mean()
             test_loss += loss.item()
 

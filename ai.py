@@ -40,7 +40,7 @@ class AI:
         Y = []
         labels = {}
         o_labels = {}
-        with open(file, "r") as f:
+        with open(file, "r", newline="", encoding="utf-8") as f:
             reader = csv.reader(f)
             for (rowIndex, row) in enumerate(reader):
                 if rowIndex == 0:

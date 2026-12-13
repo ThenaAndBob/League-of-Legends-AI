@@ -24,7 +24,7 @@ class Prediction:
         self.Gold_Chain = Trainer()
 
         count = 0
-        with open(self.default_file, "r") as f:
+        with open(self.default_file, "r", newline="", encoding="utf-8") as f:
             reader = csv.reader(f)
             for row in reader:
                 if count == 0:
@@ -36,7 +36,7 @@ class Prediction:
     def take_new(self):
         # Goal of this is to take a user defined vector, then make a prediction.
         file = "user_input/to_consume.csv"
-        with open(file, "r") as f:
+        with open(file, "r", newline="", encoding="utf-8") as f:
             reader = csv.reader(f)
 
             for row in reader:
@@ -76,7 +76,7 @@ class Prediction:
         new_firstpick = []
         new_winrates = []
 
-        with open(file, "r") as f:
+        with open(file, "r", encoding="utf-8") as f:
             wrong_way_file = json.load(f)
 
             for key,value in wrong_way_file.items():
@@ -108,7 +108,7 @@ class Prediction:
         new["firstpick"] = new_firstpick[5:] + new_firstpick[:5]
         new["champion_patch_winrate"] = new_winrates[5:] + new_winrates[:5]
 
-        with open("user_input/flipped.json", "w") as f:
+        with open("user_input/flipped.json", "w", encoding="utf-8") as f:
             json.dump(new, f, indent=4)
 
     def format_correctly(self, input_file_use_default=True, file_name=""):
@@ -124,8 +124,8 @@ class Prediction:
             "firstpick": 0,
             "champion_patch_winrate": 0
         }
-        with open(useless_file, "w") as fw:
-            with open(input_file, "r") as f:
+        with open(useless_file, "w", newline="", encoding="utf-8") as fw:
+            with open(input_file, "r", encoding="utf-8") as f:
                 user_input = json.load(f)
                 writer = csv.writer(fw)
                 writer.writerow(self.correct_types_labels)
@@ -155,8 +155,8 @@ class Prediction:
         self.tensorStuff.onlyTensorProcessing("user_input/tensors/", input_files=[vectorised_file], hard_code_mapping=True) #
 
     def temp(self):
-        with open(self.default_file, "w") as fw:
-            with open("correct_types/all.csv", "r") as f:
+        with open(self.default_file, "w", newline="", encoding="utf-8") as fw:
+            with open("correct_types/all.csv", "r", newline="", encoding="utf-8") as f:
                 reader = csv.reader(f)
                 writer = csv.writer(fw)
                 count = 0
