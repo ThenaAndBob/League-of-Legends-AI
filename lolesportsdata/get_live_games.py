@@ -544,6 +544,7 @@ class LiveGameParser:
     def _format_patch(patch):
 
         if not patch:
+            print("Live game has no patch; using 0")
             return "0"
 
         patch = str(patch)
@@ -551,11 +552,15 @@ class LiveGameParser:
         parts = patch.split(".")
 
         if len(parts) >= 2:
-            return (
-                f"{parts[0]}"
-                f"{parts[1]}"
-            )
+            # BUG FIX (2026-12-14): same encoding as test.py format_item (major*100 + minor),
+            # so "16.1" -> "1601" (was "161") and "16.10" -> "1610".
+            try:
+                return str(int(parts[0]) * 100 + int(parts[1]))
+            except ValueError:
+                print(f"Patch '{patch}' is not in the form major.minor; using it with the dots removed")
+                return f"{parts[0]}{parts[1]}"
 
+        print(f"Patch '{patch}' is not in the form major.minor; using it as it is")
         return patch.replace(
             ".",
             "",

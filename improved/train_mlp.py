@@ -14,11 +14,12 @@ import os
 import sys
 
 import numpy as np
+import pandas as pd
 import torch
 import torch.nn as nn
 
-from common import (HERE, TRAIN_END, Scaler, gold_chain_extra, load_games, metrics,
-                    recency_weights, save_predictions, split, symmetric_predict, with_extra)
+from common import (TRAIN_END, Scaler, gold_chain_extra, load_games, metrics, model_folder,
+                    recency_weights, save_predictions, split, symmetric_predict, with_extra, write_info)
 
 torch.manual_seed(0)
 EPOCHS, PATIENCE, BATCH = 60, 6, 256
@@ -60,6 +61,7 @@ def main():
             return torch.sigmoid(model(torch.tensor(sc.transform(Xdf[X.columns]), dtype=torch.float32))).numpy()
 
     best, best_state, bad = np.inf, None, 0
+    history = []
     for epoch in range(EPOCHS):
         model.train()
         perm = torch.randperm(len(Xt))
@@ -73,6 +75,7 @@ def main():
         m = metrics(val["blue_win"], pv)
         print(f"epoch {epoch + 1:02d}  val log loss {m['log_loss']:.4f}  brier {m['brier']:.4f}  "
               f"acc {m['accuracy']:.4f}  ece {m['ece']:.4f}", flush=True)
+        history.append({"epoch": epoch + 1, **{k: float(v) for k, v in m.items()}})
         if m["log_loss"] < best - 1e-4:
             best, best_state, bad = m["log_loss"], {k: v.clone() for k, v in model.state_dict().items()}, 0
         else:
@@ -80,13 +83,22 @@ def main():
             if bad >= PATIENCE:
                 break
     model.load_state_dict(best_state)
-    os.makedirs(os.path.join(HERE, "models"), exist_ok=True)
     torch.save({"state": best_state, "columns": list(X.columns), "mean": sc.mean, "std": sc.std},
-               os.path.join(HERE, "models", f"{name}.pt"))
+               os.path.join(model_folder(name), "model.pt"))
+    pd.DataFrame(history).to_csv(os.path.join(model_folder(name), "history.csv"), index=False)
 
     pv, pt = symmetric_predict(predict, val, extra), symmetric_predict(predict, test, extra)
     print(name, "best val", {k: round(v, 4) for k, v in metrics(val["blue_win"], pv).items()})
     save_predictions(name, (val, test), pv, pt)
+    write_info(name, "New MLP: BCE loss, ReLU, centred inputs, side-swap, val early stopping"
+               + (" + out-of-fold gold-chain predictions" if use_gold else ""),
+               {"model.pt": "torch.save of {state: Classifier state_dict (train_mlp.Classifier), columns, mean, std}; "
+                            "p = sigmoid(model((X[columns] - mean) / std)), averaged over both side orientations",
+                "history.csv": "validation metrics per epoch"},
+               settings={"epochs_max": EPOCHS, "patience": PATIENCE, "batch": BATCH, "lr": 1e-3,
+                         "weight_decay": 1e-4, "best_epoch": int(np.argmin([h["log_loss"] for h in history]) + 1),
+                         "recency_half_life_days": 365, "gold_chain_inputs": use_gold},
+               val_metrics=metrics(val["blue_win"], pv), sets=(train, val, test))
 
 
 if __name__ == "__main__":

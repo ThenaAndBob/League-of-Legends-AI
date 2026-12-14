@@ -58,6 +58,10 @@ MIN_GAMES_SMALL = 2
 LARGE_LEAGUES   = {"LEC","LCS","LCK","LPL","PCS","CBLOL","LCKC","LDL","NACL","VCS"}
 MIN_REMAKE_SECONDS = 300  # games under 5 minutes are remakes/forfeits
 
+# BUG FIX (2026-12-14): read patch as text. As a number, "15.10" became 15.1 and then patch 1501
+# (the same as 15.01), and "15.20" became 1502.
+READ_AS_TEXT = {"patch": str}
+
 # League name normalization — fixes known OE inconsistencies
 LEAGUE_NAME_MAP = {
     "LVP SL":    "LVP_SL",
@@ -203,9 +207,11 @@ def compute_derived(ldf: pd.DataFrame, league: str) -> dict:
     date_c = find_col(ldf,"date","datetime","starttime")
     if not all([gid_c,patch_c,champ_c,res_c,team_c,pos_c,date_c]): return {}
 
-    t_rows = ldf[ldf[pos_c].astype(str).str.lower()=="team"].sort_values(date_c).copy()
-    p_rows = ldf[ldf[pos_c].astype(str).str.lower().isin(ROLES)].sort_values(date_c).copy()
-    game_meta = t_rows.drop_duplicates(subset=[gid_c])[[gid_c,date_c,patch_c]].sort_values(date_c)
+    # BUG FIX (2026-12-14): stable sorts, and games with the same timestamp ordered by gameid.
+    # The default sort could put tied games in a different order on each run.
+    t_rows = ldf[ldf[pos_c].astype(str).str.lower()=="team"].sort_values(date_c, kind="stable").copy()
+    p_rows = ldf[ldf[pos_c].astype(str).str.lower().isin(ROLES)].sort_values(date_c, kind="stable").copy()
+    game_meta = t_rows.drop_duplicates(subset=[gid_c])[[gid_c,date_c,patch_c]].sort_values([date_c, gid_c], kind="stable")
 
     cpw=defaultdict(int); cpg=defaultdict(int)
     tpw=defaultdict(int); tpg=defaultdict(int)
@@ -525,7 +531,7 @@ def main():
             print(f"  ✗ Not found: {f}"); continue
         print(f"  {f.name}…", end=" ", flush=True)
         try:
-            df=pd.read_csv(f, low_memory=False)
+            df=pd.read_csv(f, low_memory=False, dtype=READ_AS_TEXT)
             df.columns=[c.lower().strip() for c in df.columns]
             print(f"{len(df):,} rows")
             frames.append(df)

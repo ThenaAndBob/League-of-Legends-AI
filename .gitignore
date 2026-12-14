@@ -4,3 +4,18 @@ tensors/
 prev_data/
 all_mid/
 models/
+# outputs of the improved/ pipeline: never commit data, models, predictions, logs or keys
+*.log
+logs/
+*.pkl
+*.npz
+*.npy
+__pycache__/
+.DS_Store
+improved/data/
+improved/predictions/
+improved/predictions_pc/
+improved/user_games/
+improved/incremental/data/
+# a hand-written name table, not data: kept despite *.csv above
+!improved/name_aliases.csv

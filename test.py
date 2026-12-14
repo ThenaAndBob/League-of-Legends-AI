@@ -301,8 +301,15 @@ class Formatting:
                             elif item != "":
                                 choices.sort()
                                 if item not in choices:
-                                    oneHotLocation = list(map(str.lower, choices)).index(item.lower())
-                                    print(choices)
+                                    # BUG FIX (2026-12-14): a name never seen in the training data used to
+                                    # crash here (ValueError from .index). Now it is zeroed out, with a message.
+                                    lowered = list(map(str.lower, choices))
+                                    if item.lower() in lowered:
+                                        oneHotLocation = lowered.index(item.lower())
+                                        print(choices)
+                                    else:
+                                        print(f"Name '{item}' in column '{column}' was not recognised and was zeroed out")
+                                        oneHotLocation = -1     # matches no position, so the one-hot is all zeros
                                 else:
                                     oneHotLocation = choices.index(item)
                                 oneHot = [1 if y == oneHotLocation else 0 for y in range(len(choices))]

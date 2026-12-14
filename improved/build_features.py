@@ -12,7 +12,7 @@ Compared with lol_split_by_league.py this:
 
 Output: improved/data/games.csv  (blue_* / red_* columns, label blue_win)
 
-Usage:  python improved/build_features.py            (reads 20xx_*.csv in repo root)
+Usage:  python improved/build_features.py            (reads 20xx_*.csv from oracle_raw/, else the repo folder)
 """
 import glob
 import math
@@ -29,7 +29,7 @@ OUT_DIR = os.path.join(HERE, "data")
 
 FIRST_YEAR = 2018
 ROLES = ["top", "jng", "mid", "bot", "sup"]
-INTERNATIONAL = {"WLDS", "MSI", "EWC", "FST", "RR", "MSC", "IEM", "ASI", "WC"}
+INTERNATIONAL = {"WLDs", "WLDS", "MSI", "EWC", "FST", "RR", "MSC", "IEM", "ASI", "WC"}      # Oracle's Elixir writes Worlds as "WLDs" (until 2026-12-14 only "WLDS" was listed: Worlds was treated as regional)
 
 # Elo settings
 ELO_START = 1500.0
@@ -73,13 +73,9 @@ def load_raw(files):
     return df
 
 
-def main():
-    files = sorted(f for f in glob.glob(os.path.join(REPO, "20*_LoL_esports_match_data_from_OraclesElixir.csv"))
-                   if int(os.path.basename(f)[:4]) >= FIRST_YEAR)
-    if not files:
-        sys.exit("No Oracle's Elixir CSVs found in the repo folder.")
-    df = load_raw(files)
-
+def assemble_games(df):
+    """One record per complete game: (date, gameid, blue team row, red team row, blue players, red players),
+    sorted by date then gameid. Games without exactly 1+1 team rows, 5+5 players and a clear result are skipped."""
     teams = df[df["position"] == "team"]
     players = df[df["position"].isin(ROLES)]
 
@@ -103,37 +99,55 @@ def main():
             continue
         games.append((b["date"], gid, b, r, bp, rp))
     games.sort(key=lambda x: (x[0], str(x[1])))
-    print(f"  {len(games):,} complete games", flush=True)
+    return games
 
-    # ---- running state ------------------------------------------------------
-    team_elo, team_games, team_year = {}, defaultdict(int), {}
-    team_last_date, team_form = {}, defaultdict(lambda: deque(maxlen=20))
-    team_last_roster = {}
-    league_teams = defaultdict(set)
-    player_elo, player_games = {}, defaultdict(int)
-    h2h = defaultdict(int)                       # (winner, loser) -> wins
-    series = defaultdict(lambda: [0, 0])         # (teamA, teamB, day) -> [A wins, B wins]
-    champ_w, champ_g = defaultdict(int), defaultdict(int)            # (patch, champ)
-    tp_w, tp_g = defaultdict(int), defaultdict(int)                  # (patch, team)
-    pc_w, pc_g = defaultdict(int), defaultdict(int)                  # (player, champ)
 
-    def league_mean(league):
-        ts = [team_elo[t] for t in league_teams[league] if t in team_elo]
+def _deque20():
+    return deque(maxlen=20)
+
+
+def _zero_pair():
+    return [0, 0]
+
+
+class FeatureState:
+    """The running history (Elo, form, head-to-head, champion / team / player win rates...).
+    features(game) reads one game's pre-game features from it; update(game, rec) adds the game's result.
+    Picklable, so the state after the whole history can be saved once and new games scored in seconds
+    (see improved/history_state.py). compute_features below is exactly the old walk, using this class."""
+
+    def __init__(self):
+        self.team_elo, self.team_games, self.team_year = {}, defaultdict(int), {}
+        self.team_last_date, self.team_form = {}, defaultdict(_deque20)
+        self.team_last_roster = {}
+        self.league_teams = defaultdict(set)
+        self.player_elo, self.player_games = {}, defaultdict(int)
+        self.h2h = defaultdict(int)                       # (winner, loser) -> wins
+        self.series = defaultdict(_zero_pair)             # (teamA, teamB, day) -> [A wins, B wins]
+        self.champ_w, self.champ_g = defaultdict(int), defaultdict(int)            # (patch, champ)
+        self.tp_w, self.tp_g = defaultdict(int), defaultdict(int)                  # (patch, team)
+        self.pc_w, self.pc_g = defaultdict(int), defaultdict(int)                  # (player, champ)
+        self.last_date = None
+
+    def league_mean(self, league):
+        ts = [self.team_elo[t] for t in self.league_teams[league] if t in self.team_elo]
         return float(np.mean(ts)) if ts else ELO_START
 
-    def get_team_elo(t, league, year):
-        if t not in team_elo:
-            team_elo[t] = league_mean(league) if league not in INTERNATIONAL else ELO_START
-        elif team_year.get(t) is not None and team_year[t] != year:
-            m = league_mean(league) if league not in INTERNATIONAL else ELO_START
-            team_elo[t] = (1 - SEASON_REGRESS) * team_elo[t] + SEASON_REGRESS * m
-        team_year[t] = year
+    def get_team_elo(self, t, league, year):
+        if t not in self.team_elo:
+            self.team_elo[t] = self.league_mean(league) if league not in INTERNATIONAL else ELO_START
+        elif self.team_year.get(t) is not None and self.team_year[t] != year:
+            m = self.league_mean(league) if league not in INTERNATIONAL else ELO_START
+            self.team_elo[t] = (1 - SEASON_REGRESS) * self.team_elo[t] + SEASON_REGRESS * m
+        self.team_year[t] = year
         if league not in INTERNATIONAL:
-            league_teams[league].add(t)
-        return team_elo[t]
+            self.league_teams[league].add(t)
+        return self.team_elo[t]
 
-    rows = []
-    for date, gid, b, r, bp, rp in games:
+    def features(self, game):
+        """Pre-game features of one game (date, gameid, blue team row, red team row, blue players, red players).
+        Returns (rec, ctx); ctx is what update() needs."""
+        date, gid, b, r, bp, rp = game
         league = b["league"]
         year = date.year
         patch = b["patch"]
@@ -146,34 +160,35 @@ def main():
 
         day = date.strftime("%Y-%m-%d")
         skey = (min(bt, rt), max(bt, rt), day)
-        s = series[skey]
+        s = self.series[skey]
         rec["blue_series_wins"], rec["red_series_wins"] = (s[0], s[1]) if bt <= rt else (s[1], s[0])
-        rec["blue_h2h_wins"], rec["red_h2h_wins"] = h2h[(bt, rt)], h2h[(rt, bt)]
+        rec["blue_h2h_wins"], rec["red_h2h_wins"] = self.h2h[(bt, rt)], self.h2h[(rt, bt)]
 
         side_players = {}
         for side, t, pl in (("blue", bt, bp), ("red", rt, rp)):
-            elo = get_team_elo(t, league, year)
-            form = team_form[t]
-            last = team_last_date.get(t)
+            elo = self.get_team_elo(t, league, year)
+            form = self.team_form[t]
+            last = self.team_last_date.get(t)
             pkeys = list(pl["playerkey"])
             champs = list(pl["champion"].fillna("?"))
             pel = []
             for pk in pkeys:
-                if pk not in player_elo:
-                    player_elo[pk] = elo   # a new player starts at their team's level
-                pel.append(player_elo[pk])
-            prev = team_last_roster.get(t)
+                if pk not in self.player_elo:
+                    self.player_elo[pk] = elo   # a new player starts at their team's level
+                pel.append(self.player_elo[pk])
+            prev = self.team_last_roster.get(t)
+            champ_w, champ_g, pc_w, pc_g = self.champ_w, self.champ_g, self.pc_w, self.pc_g
             rec.update({
                 f"{side}_elo": elo,
                 f"{side}_player_elo_mean": float(np.mean(pel)),
                 f"{side}_player_elo_min": float(np.min(pel)),
-                f"{side}_log_games": math.log1p(team_games[t]),
-                f"{side}_player_log_games": float(np.mean([math.log1p(player_games[p]) for p in pkeys])),
+                f"{side}_log_games": math.log1p(self.team_games[t]),
+                f"{side}_player_log_games": float(np.mean([math.log1p(self.player_games[p]) for p in pkeys])),
                 f"{side}_last5_wr": shrunk(sum(list(form)[-5:]), len(list(form)[-5:]), 2),
                 f"{side}_last20_wr": shrunk(sum(form), len(form), 4),
                 f"{side}_days_rest": min((date - last).days, 365) if last is not None else 365.0,
                 f"{side}_roster_continuity": (len(set(pkeys) & prev) / 5.0) if prev else 0.0,
-                f"{side}_patch_team_wr": shrunk(tp_w[(patch, t)], tp_g[(patch, t)], TEAM_PATCH_PRIOR),
+                f"{side}_patch_team_wr": shrunk(self.tp_w[(patch, t)], self.tp_g[(patch, t)], TEAM_PATCH_PRIOR),
                 f"{side}_champ_wr_mean": float(np.mean([shrunk(champ_w[(patch, c)], champ_g[(patch, c)], CHAMP_PRIOR) for c in champs])),
                 f"{side}_champ_log_games": float(np.mean([math.log1p(champ_g[(patch, c)]) for c in champs])),
                 f"{side}_player_champ_log_games": float(np.mean([math.log1p(pc_g[(p, c)]) for p, c in zip(pkeys, champs)])),
@@ -189,34 +204,68 @@ def main():
         for m in (10, 15, 20):
             k, ok = pd.to_numeric(b.get(f"killsat{m}"), errors="coerce"), pd.to_numeric(b.get(f"opp_killsat{m}"), errors="coerce")
             rec[f"target_killdiffat{m}"] = k - ok
-        rows.append(rec)
+        return rec, (date, patch, bt, rt, skey, side_players)
 
-        # ---- update state with this game's result -----------------------------
+    def update(self, rec, ctx):
+        """Add one game's result to the state."""
+        date, patch, bt, rt, skey, side_players = ctx
+        blue_win = rec["blue_win"]
         exp_b = expected(rec["blue_elo"], rec["red_elo"])
         for t, won, e in ((bt, blue_win, exp_b), (rt, 1 - blue_win, 1 - exp_b)):
-            k = K_NEW if team_games[t] < EST_GAMES else K_EST
-            team_elo[t] += k * (won - e)
-            team_games[t] += 1
-            team_form[t].append(won)
-            team_last_date[t] = date
-            tp_g[(patch, t)] += 1
-            tp_w[(patch, t)] += won
+            k = K_NEW if self.team_games[t] < EST_GAMES else K_EST
+            self.team_elo[t] += k * (won - e)
+            self.team_games[t] += 1
+            self.team_form[t].append(won)
+            self.team_last_date[t] = date
+            self.tp_g[(patch, t)] += 1
+            self.tp_w[(patch, t)] += won
         exp_pb = expected(rec["blue_player_elo_mean"], rec["red_player_elo_mean"])
         for side, won, e in (("blue", blue_win, exp_pb), ("red", 1 - blue_win, 1 - exp_pb)):
             pkeys, champs = side_players[side]
             for p, c in zip(pkeys, champs):
-                player_elo[p] += PLAYER_K * (won - e)
-                player_games[p] += 1
-                champ_g[(patch, c)] += 1
-                champ_w[(patch, c)] += won
-                pc_g[(p, c)] += 1
-                pc_w[(p, c)] += won
-        team_last_roster[bt], team_last_roster[rt] = set(side_players["blue"][0]), set(side_players["red"][0])
+                self.player_elo[p] += PLAYER_K * (won - e)
+                self.player_games[p] += 1
+                self.champ_g[(patch, c)] += 1
+                self.champ_w[(patch, c)] += won
+                self.pc_g[(p, c)] += 1
+                self.pc_w[(p, c)] += won
+        self.team_last_roster[bt], self.team_last_roster[rt] = set(side_players["blue"][0]), set(side_players["red"][0])
         winner, loser = (bt, rt) if blue_win else (rt, bt)
-        h2h[(winner, loser)] += 1
-        series[skey][0 if winner == skey[0] else 1] += 1
+        self.h2h[(winner, loser)] += 1
+        self.series[skey][0 if winner == skey[0] else 1] += 1
+        self.last_date = date if self.last_date is None else max(self.last_date, date)
 
-    out = pd.DataFrame(rows)
+
+def compute_features(games, no_update=frozenset(), state=None):
+    """Walk the games in order: read each game's pre-game features from the running state, then add
+    its result to the state. Games in no_update are featurised but their results are not added.
+    state: a FeatureState to continue from (default: an empty history). It is updated in place."""
+    state = FeatureState() if state is None else state
+    rows = []
+    for game in games:
+        rec, ctx = state.features(game)
+        rows.append(rec)
+        if game[1] in no_update:
+            continue
+        state.update(rec, ctx)
+    return pd.DataFrame(rows)
+
+
+def main():
+    files = []
+    for folder in (os.path.join(REPO, "oracle_raw"), REPO):       # oracle_raw/ first, then the repo folder
+        files = sorted(f for f in glob.glob(os.path.join(folder, "20*_LoL_esports_match_data_from_OraclesElixir.csv"))
+                       if int(os.path.basename(f)[:4]) >= FIRST_YEAR)
+        if files:
+            print(f"  reading {len(files)} Oracle's Elixir file(s) from {folder}")
+            break
+    if not files:
+        sys.exit("No Oracle's Elixir CSVs found (looked in oracle_raw/ and the repo folder).")
+    df = load_raw(files)
+
+    games = assemble_games(df)
+    print(f"  {len(games):,} complete games", flush=True)
+    out = compute_features(games)
     os.makedirs(OUT_DIR, exist_ok=True)
     path = os.path.join(OUT_DIR, "games.csv")
     out.to_csv(path, index=False, encoding="utf-8")

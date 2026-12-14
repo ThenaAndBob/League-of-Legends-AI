@@ -17,11 +17,22 @@ What IS different:
     it on the test set (as before) is saved as well, to show how much that flatters.
 
 Run from the repo root:  python improved/original_time_split.py
-Writes improved/predictions/original_time_split.npz
+Writes improved/predictions/<name>.npz and saves the trained models in improved/models/<name>/:
+  gold_chain.pt          the 3 gold-chain Regressors + the scaling they were trained with
+  classifier_best_val.pt the Classifier at the epoch with the best validation log loss (the result)
+  classifier_best_test_acc.pt  the Classifier at the epoch with the best TEST accuracy (how epochs
+                         were picked before; kept only to show how much that flatters)
+  scaling.npz            std of every input column (inputs are divided by std + 1e-8) and the patch
+                         offset used by the loss weights
+  history.csv            per epoch: validation log loss/accuracy, test accuracy, seconds
+  info.json              what was trained, on what data and split, settings, best epochs
+SMOKE=1 runs write <name>_smoke instead, so they can't be mistaken for real results.
 """
 import csv
+import json
 import math
 import os
+import subprocess
 import sys
 import time
 
@@ -45,10 +56,25 @@ SMOKE = os.environ.get("SMOKE") == "1"       # tiny run to check the code end to
 #   1. real game length (gamelength_sec / 600, tens of minutes) instead of X column 1610 (team1_last5)
 #   2. one penalty per game instead of a (batch, batch) broadcast
 FIXED = os.environ.get("FIXED") == "1"
-OUT_NAME = "original_time_split_fixed" if FIXED else "original_time_split"
+# DATA=cache (default): the PC's vectorised/all.csv (cached), which has the old patch bug (15.10 -> 1501).
+# DATA=new: improved/incremental/data (same pipeline, patch read as text, fresh download), with FIXED=1 only.
+DATA = os.environ.get("DATA", "cache")
+if DATA not in ("cache", "new"):
+    sys.exit(f"DATA must be 'cache' or 'new', not {DATA!r}")
+if DATA == "new" and not FIXED:
+    sys.exit("DATA=new is only set up with FIXED=1 (the unfixed loss reads game length from a CSV position "
+             "that only exists in the cached data)")
+OUT_NAME = (("original_time_split_fixed" if FIXED else "original_time_split") + ("_patchfix" if DATA == "new" else "")
+            + ("_smoke" if SMOKE else ""))
+MODEL_DIR = os.path.join(HERE, "models", OUT_NAME)
 CLS_EPOCHS = 1 if SMOKE else 100
 GOLD_EPOCHS = 1 if SMOKE else 6
 CACHE = os.path.join(HERE, "data", "original_sparse.npz")
+# DEVICE=mps (default when available): the Mac GPU. Sparse matmul isn't supported there, so each batch is
+# made dense before it goes to the GPU (same maths; results differ from the CPU only in rounding).
+# DEVICE=cpu: the original sparse path.
+DEVICE = torch.device(os.environ.get("DEVICE", "mps" if torch.backends.mps.is_available() else "cpu"))
+CHUNK = 4096 if DEVICE.type == "cpu" else 512      # rows per prediction chunk (dense on the GPU)
 
 
 # ----------------------------------------------------------------- columns ----
@@ -139,13 +165,22 @@ def to_torch(Xs):
 
 
 def forward(model, xs, dense_extra=None):
-    """model(x) where x = [sparse xs | dense_extra]; first Linear done as sparse matmul."""
+    """model(x) where x = [sparse xs | dense_extra]. On the CPU the first Linear is a sparse matmul;
+    on the GPU the batch is made dense first. Inputs come from the CPU; the output is on DEVICE."""
     first, rest = model.net[0], model.net[1:]
     p = xs.shape[1]
-    h = torch.sparse.mm(to_torch(xs), first.weight[:, :p].T) + first.bias
+    if DEVICE.type == "cpu":
+        h = torch.sparse.mm(to_torch(xs), first.weight[:, :p].T) + first.bias
+    else:
+        x = torch.from_numpy(xs.toarray().astype(np.float32, copy=False)).to(DEVICE)
+        h = x @ first.weight[:, :p].T + first.bias
     if dense_extra is not None:
-        h = h + dense_extra @ first.weight[:, p:].T
+        h = h + dense_extra.to(DEVICE) @ first.weight[:, p:].T
     return rest(h)
+
+
+def cpu_state(model):
+    return {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
 
 
 # ------------------------------------------------------------- gold chain ----
@@ -160,6 +195,7 @@ def train_gold_chain(X, Ymid, patch_index, train_idx):
 
     extra = None                               # raw true targets appended by the chain
     models = []
+    scaling = {"std_x": None, "std_e": [], "y_mean": [], "y_std": [], "columns": Y_indices}
     for k, columns in enumerate(Y_indices):
         std_x = col_std(X[train_idx])
         Xs = X @ sp.diags(1.0 / (std_x + EPS))
@@ -172,8 +208,11 @@ def train_gold_chain(X, Ymid, patch_index, train_idx):
 
         Yc = Ymid[:, columns]
         y_mean, y_std = Yc[train_idx].mean(0), Yc[train_idx].std(0, ddof=1)
+        scaling["std_x"] = std_x
+        scaling["std_e"].append(None if extra is None else std_e)
+        scaling["y_mean"].append(y_mean); scaling["y_std"].append(y_std)
         Yt = torch.tensor((Yc - y_mean) / (y_std + EPS), dtype=torch.float32)
-        model = Regressor(X.shape[1] + (0 if extra is None else extra.shape[1]))
+        model = Regressor(X.shape[1] + (0 if extra is None else extra.shape[1])).to(DEVICE)
         opt = torch.optim.Adam(model.parameters(), lr=5e-5, weight_decay=1e-2)
         mse = nn.MSELoss(reduction="none")
         patch_col = np.asarray(Xs[:, patch_index].todense()).ravel()
@@ -185,19 +224,19 @@ def train_gold_chain(X, Ymid, patch_index, train_idx):
                 b = perm[i:i + 32]
                 opt.zero_grad()
                 pred = forward(model, Xs[b], None if E is None else E[b])
-                w = 100 * (1 - torch.exp(-1 * (torch.tensor(patch_col[b]).unsqueeze(1) - smallest)))
-                loss = (mse(pred, Yt[b]) * w).mean()
+                w = 100 * (1 - torch.exp(-1 * (torch.tensor(patch_col[b], dtype=torch.float32).unsqueeze(1) - smallest)))
+                loss = (mse(pred, Yt[b].to(DEVICE)) * w.to(DEVICE)).mean()
                 loss.backward()
                 opt.step()
                 if SMOKE and i > 32 * 5:
                     break
             print(f"  gold chain model {k} epoch {epoch} done", flush=True)
-        state_epoch5 = {kk: v.clone() for kk, v in model.state_dict().items()}
+        state_epoch5 = {kk: v.clone() for kk, v in model.state_dict().items()}   # (same device as model)
         model.load_state_dict(state_epoch5)
         model.eval()
         models.append(model)
         extra = Yc if extra is None else np.hstack([extra, Yc])    # X = cat([X, Y_correct])
-    return models
+    return models, scaling
 
 
 def chain_predict(models, Xs_cls, rows):
@@ -206,9 +245,9 @@ def chain_predict(models, Xs_cls, rows):
     with torch.no_grad():
         for m in models:
             outs = []
-            for i in range(0, len(rows), 4096):
-                b = rows[i:i + 4096]
-                outs.append(forward(m, Xs_cls[b], None if out is None else out[i:i + 4096]))
+            for i in range(0, len(rows), CHUNK):
+                b = rows[i:i + CHUNK]
+                outs.append(forward(m, Xs_cls[b], None if out is None else out[i:i + CHUNK]).cpu())
             o = torch.cat(outs)
             out = o if out is None else torch.cat([out, o], dim=1)
     return out
@@ -232,8 +271,22 @@ def log_loss(y, p):
     return float(-np.mean(y * np.log(p) + (1 - y) * np.log(1 - p)))
 
 
+def load_new_data():
+    """improved/incremental/data: rows in the same column layout as all.csv, plus gameid/league per row."""
+    sys.path.insert(0, os.path.join(HERE, "incremental"))
+    from load import load_all
+    d = load_all()
+    reg = d.registry
+    patch_index = reg.numeric_id[reg.columns.index("patch")]
+    print(f"  loaded incremental data {d.X.shape}, patch -> X column {patch_index} '{d.feature_names()[patch_index]}'")
+    return d.X.astype(np.float32).tocsr(), d.winner, d.Ymid, patch_index, d.gamelength_sec / 600.0, d.meta
+
+
 def main():
-    if os.path.exists(CACHE):
+    meta = None
+    if DATA == "new":
+        X, winner, Ymid, patch_index, game_length_new, meta = load_new_data()
+    elif os.path.exists(CACHE):
         z = np.load(CACHE, allow_pickle=False)
         X = sp.csr_matrix((z["data"], z["indices"], z["indptr"]), shape=tuple(z["shape"]))
         winner, Ymid, input_labels, header = z["winner"], z["Ymid"], z["input_labels"], list(z["header"])
@@ -244,14 +297,17 @@ def main():
         np.savez(CACHE, data=X.data, indices=X.indices, indptr=X.indptr, shape=np.array(X.shape),
                  winner=winner, Ymid=Ymid, input_labels=input_labels, header=np.array(header))
 
-    patch_index = header.index("patch")                       # as punish_weakness.py
-    game_length_index = header.index("gamelength_sec")
-    print(f"  patch_index {patch_index} -> X column '{input_labels[patch_index]}'")
-    print(f"  game_length_index {game_length_index} -> X column '{input_labels[game_length_index]}' "
-          f"(gamelength_sec itself is not an input)")
+    if DATA == "cache":
+        patch_index = header.index("patch")                       # as punish_weakness.py
+        game_length_index = header.index("gamelength_sec")
+        print(f"  patch_index {patch_index} -> X column '{input_labels[patch_index]}'")
+        print(f"  game_length_index {game_length_index} -> X column '{input_labels[game_length_index]}' "
+              f"(gamelength_sec itself is not an input)")
 
     keep = ~(Ymid == 0).all(axis=1)                           # corrupt-data mask
     X, winner, Ymid = X[keep], winner[keep], Ymid[keep]
+    if meta is not None:
+        meta = meta[keep].reset_index(drop=True)
     patch = np.asarray(X[:, patch_index].todense()).ravel()
     train_idx = np.nonzero(patch < TRAIN_PATCH_END)[0]
     val_idx = np.nonzero((patch >= TRAIN_PATCH_END) & (patch < VAL_PATCH_END))[0]
@@ -259,7 +315,7 @@ def main():
     print(f"  games after mask {X.shape[0]:,}: train {len(train_idx):,}  val {len(val_idx):,}  test {len(test_idx):,}")
 
     print("training gold chain", flush=True)
-    gold = train_gold_chain(X, Ymid, patch_index, train_idx)
+    gold, gold_scaling = train_gold_chain(X, Ymid, patch_index, train_idx)
 
     std_x = col_std(X[train_idx])
     Xs = (X @ sp.diags(1.0 / (std_x + EPS))).tocsr()
@@ -267,7 +323,8 @@ def main():
     G = chain_predict(gold, Xs, all_idx)                      # 180 stacked predictions
     Y = torch.tensor((winner + 1) / 2).unsqueeze(1)           # 1 = red (team2) wins
     if FIXED:
-        game_length = torch.tensor(read_game_length(game_length_index)[keep], dtype=torch.float32)
+        gl = game_length_new[keep] if DATA == "new" else read_game_length(game_length_index)[keep]
+        game_length = torch.tensor(gl, dtype=torch.float32)
         print(f"  FIXED: real game length (tens of minutes) min {game_length.min():.2f} "
               f"max {game_length.max():.2f} mean {game_length.mean():.2f}")
     else:
@@ -275,54 +332,122 @@ def main():
     patch_s = np.asarray(Xs[:, patch_index].todense()).ravel()
     smallest = float(patch_s.min())
 
-    model = Classifier(shape=X.shape[1] + G.shape[1])
+    model = Classifier(shape=X.shape[1] + G.shape[1]).to(DEVICE)
+    print(f"  training on {DEVICE}", flush=True)
     criterion = nn.BCEWithLogitsLoss(reduction="none")
     opt = torch.optim.Adam(model.parameters(), lr=1e-5, weight_decay=1e-2)
 
     def predict(rows):
         model.eval()
         with torch.no_grad():
-            return np.concatenate([torch.sigmoid(forward(model, Xs[rows[i:i + 4096]], G[rows[i:i + 4096]])).numpy().ravel()
-                                   for i in range(0, len(rows), 4096)])
+            return np.concatenate([torch.sigmoid(forward(model, Xs[rows[i:i + CHUNK]], G[rows[i:i + CHUNK]])).cpu().numpy().ravel()
+                                   for i in range(0, len(rows), CHUNK)])
 
     y_val, y_test = Y[val_idx].numpy().ravel(), Y[test_idx].numpy().ravel()
     best_val, best_test_acc = (np.inf, None, None), (-1, None, None)
+    best_val_state = best_test_state = None
+    best_val_epoch = best_test_epoch = None
+    history = []
     rng = np.random.default_rng(15)
     for epoch in range(CLS_EPOCHS):
+        t_epoch = time.time()
         model.train()
         perm = rng.permutation(train_idx)
         for i in range(0, len(perm), 32):
             b = perm[i:i + 32]
             opt.zero_grad()
             logits = forward(model, Xs[b], G[b])
-            loss = criterion(logits, Y[b]).squeeze()
-            w = 100 * (1 - torch.exp(-0.5 * (torch.tensor(patch_s[b]) - smallest)))
+            yb, glb = Y[b].to(DEVICE), game_length[b].to(DEVICE)
+            loss = criterion(logits, yb).squeeze()
+            w = 100 * (1 - torch.exp(-0.5 * (torch.tensor(patch_s[b], dtype=torch.float32).to(DEVICE) - smallest)))
             loss = loss * w
             # as in punish_weakness.py: game lengths have shape (32,) and probabilities (32, 1),
             # so this broadcasts to a 32x32 grid (every game paired with every game length)
             if FIXED:
-                loss = loss + punish_weakness(torch.sigmoid(logits), Y[b], game_length[b].unsqueeze(1)).squeeze(1)
+                loss = loss + punish_weakness(torch.sigmoid(logits), yb, glb.unsqueeze(1)).squeeze(1)
             else:
-                loss = loss + punish_weakness(torch.sigmoid(logits), Y[b], game_length[b])
+                loss = loss + punish_weakness(torch.sigmoid(logits), yb, glb)
             loss.mean().backward()
             if SMOKE and i > 32 * 5:
                 break
             opt.step()
         pv, pt = predict(val_idx), predict(test_idx)
         vll, tacc = log_loss(y_val, pv), float(np.mean((pt >= 0.5) == (y_test == 1)))
-        print(f"epoch {epoch + 1:03d}  val log loss {vll:.4f}  val acc {np.mean((pv >= 0.5) == (y_val == 1)):.4f}  "
-              f"test acc {tacc:.4f}", flush=True)
+        vacc = float(np.mean((pv >= 0.5) == (y_val == 1)))
+        secs = time.time() - t_epoch
+        print(f"epoch {epoch + 1:03d}  val log loss {vll:.4f}  val acc {vacc:.4f}  "
+              f"test acc {tacc:.4f}  ({secs:.0f}s)", flush=True)
+        history.append({"epoch": epoch + 1, "val_log_loss": vll, "val_acc": vacc, "test_acc": tacc, "seconds": round(secs, 1)})
         if vll < best_val[0]:
             best_val = (vll, pv, pt)
+            best_val_epoch = epoch + 1
+            best_val_state = cpu_state(model)
         if tacc > best_test_acc[0]:
             best_test_acc = (tacc, pv, pt)
+            best_test_epoch = epoch + 1
+            best_test_state = cpu_state(model)
 
     os.makedirs(os.path.join(HERE, "predictions"), exist_ok=True)
     # convert to p(blue wins), y = blue won
+    ids = {}
+    if meta is not None:      # which game and league each prediction is (for per-league results)
+        ids = {"gameid_val": meta["gameid"].to_numpy()[val_idx].astype(str),
+               "league_val": meta["league"].to_numpy()[val_idx].astype(str),
+               "gameid_test": meta["gameid"].to_numpy()[test_idx].astype(str),
+               "league_test": meta["league"].to_numpy()[test_idx].astype(str)}
     np.savez(os.path.join(HERE, "predictions", OUT_NAME + ".npz"),
              y_val=1 - y_val, p_val=1 - best_val[1], y_test=1 - y_test, p_test=1 - best_val[2],
-             p_test_selected_on_test=1 - best_test_acc[2])
+             p_test_selected_on_test=1 - best_test_acc[2], **ids)
     print(f"saved predictions/{OUT_NAME}.npz")
+
+    # ---- save the models
+    os.makedirs(MODEL_DIR, exist_ok=True)
+    torch.save({"models": [cpu_state(m) for m in gold],
+                "input_sizes": [m.net[0].in_features for m in gold],
+                "std_x": gold_scaling["std_x"], "std_e": gold_scaling["std_e"],
+                "y_mean": gold_scaling["y_mean"], "y_std": gold_scaling["y_std"],
+                "target_columns": gold_scaling["columns"]},
+               os.path.join(MODEL_DIR, "gold_chain.pt"))
+    torch.save({"state": best_val_state, "shape": X.shape[1] + G.shape[1], "epoch": best_val_epoch},
+               os.path.join(MODEL_DIR, "classifier_best_val.pt"))
+    torch.save({"state": best_test_state, "shape": X.shape[1] + G.shape[1], "epoch": best_test_epoch},
+               os.path.join(MODEL_DIR, "classifier_best_test_acc.pt"))
+    np.savez(os.path.join(MODEL_DIR, "scaling.npz"), std_x=std_x, eps=EPS, smallest_patch_scaled=smallest,
+             patch_index=patch_index)
+    with open(os.path.join(MODEL_DIR, "history.csv"), "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(history[0]))
+        w.writeheader(); w.writerows(history)
+    try:
+        commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True,
+                                cwd=REPO).stdout.strip()
+    except OSError:
+        commit = ""
+    info = {
+        "name": OUT_NAME,
+        "description": ("Your original approach (gold chain + Classifier + punish_weakness loss), retrained on the time split"
+                        + (", with the two punish_weakness bug fixes (real game length, one penalty per game)" if FIXED
+                           else ", with the loss exactly as before (both bugs reproduced)")
+                        + (", on the new data with the patch-number fix" if DATA == "new" else "")),
+        "fixed_loss_bugs": FIXED,
+        "smoke_test": SMOKE,
+        "data": (os.path.relpath(CACHE, REPO) + " (the PC's vectorised/all.csv; patch read as a number, "
+                 "so 15.10 -> 1501)") if DATA == "cache" else
+                ("improved/incremental/data (incremental pipeline on the Oracle's Elixir download of 2026-12-13, "
+                 "2018-2026; patch read as text, ties ordered by gameid)"),
+        "split_by_patch": {"train": f"< {TRAIN_PATCH_END}", "validation": f"{TRAIN_PATCH_END}-{VAL_PATCH_END - 1}",
+                           "test": f">= {VAL_PATCH_END}"},
+        "games": {"train": int(len(train_idx)), "validation": int(len(val_idx)), "test": int(len(test_idx))},
+        "inputs": int(X.shape[1]), "gold_chain_outputs": int(G.shape[1]),
+        "gold_chain": {"epochs": GOLD_EPOCHS, "lr": 5e-5, "weight_decay": 1e-2, "batch": 32},
+        "classifier": {"epochs": CLS_EPOCHS, "lr": 1e-5, "weight_decay": 1e-2, "batch": 32, "seed": 15},
+        "best_val_epoch": best_val_epoch, "best_val_log_loss": float(best_val[0]),
+        "best_test_acc_epoch": best_test_epoch, "best_test_acc": float(best_test_acc[0]),
+        "device": str(DEVICE),
+        "git_commit": commit, "finished": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    with open(os.path.join(MODEL_DIR, "info.json"), "w", encoding="utf-8") as f:
+        json.dump(info, f, indent=2)
+    print(f"saved models/{OUT_NAME}/")
 
 
 if __name__ == "__main__":

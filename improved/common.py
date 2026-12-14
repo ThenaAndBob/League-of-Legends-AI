@@ -6,7 +6,10 @@ Shared pieces for the improved pipeline:
   - centred + scaled inputs (mean and std from the training set only)
   - probability metrics: log loss, Brier score, accuracy, calibration error
 """
+import json
 import os
+import subprocess
+import time
 
 import numpy as np
 import pandas as pd
@@ -14,6 +17,7 @@ import pandas as pd
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data", "games.csv")
 PRED_DIR = os.path.join(HERE, "predictions")
+MODEL_DIR = os.path.join(HERE, "models")     # one folder per trained model
 
 TRAIN_END = pd.Timestamp("2025-07-01")   # train: everything before this
 VAL_END = pd.Timestamp("2026-01-01")     # validation: 2025 H2;  test: 2026 onwards
@@ -157,3 +161,37 @@ def save_predictions(name, df, p_val, p_test):
     ])
     out.to_csv(os.path.join(PRED_DIR, f"{name}.csv"), index=False)
     print(f"  saved predictions -> predictions/{name}.csv")
+    out.to_csv(os.path.join(model_folder(name), "predictions.csv"), index=False)
+
+
+def model_folder(name):
+    """improved/models/<name>/ (created if needed)."""
+    path = os.path.join(MODEL_DIR, name)
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def write_info(name, description, files, settings=None, val_metrics=None, sets=None, **extra):
+    """improved/models/<name>/info.json: what the model is, what it was trained on, how to load it."""
+    try:
+        commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True,
+                                cwd=HERE).stdout.strip()
+    except OSError:
+        commit = ""
+    info = {
+        "name": name,
+        "description": description,
+        "data": "improved/data/games.csv",
+        "split": {"train": f"before {TRAIN_END.date()}", "validation": f"{TRAIN_END.date()} to {VAL_END.date()}",
+                  "test": f"from {VAL_END.date()}"},
+        "games": {k: int(len(v)) for k, v in zip(("train", "validation", "test"), sets)} if sets else None,
+        "files": files,
+        "settings": settings or {},
+        "validation_metrics": {k: round(float(v), 5) for k, v in (val_metrics or {}).items()},
+        **extra,
+        "git_commit": commit,
+        "finished": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    with open(os.path.join(model_folder(name), "info.json"), "w", encoding="utf-8") as f:
+        json.dump(info, f, indent=2, default=str)
+    print(f"  saved model -> models/{name}/")
