@@ -45,9 +45,13 @@ The original pipeline's own processing (`ai.py` building `tensors/all_*`) **runs
 
 `SMOKE=1` (works with `FIXED=1`) runs a tiny version end to end in about a minute, if you change anything.
 
-## Data the Mac needs (not in git; the user copies it over)
+## Data the Mac needs
 
-These come from `mac-handoff-data.zip`, made on the PC. Unzip it in the repo root and it fills in:
+It's committed on this branch as `improved/handoff/mac-handoff-data.zip` (72 MB). From the repo root:
+```bash
+unzip -o improved/handoff/mac-handoff-data.zip
+```
+That fills in:
 
 | Path | What |
 |---|---|
@@ -68,3 +72,4 @@ LightGBM on macOS may also need `brew install libomp`.
 ## Don't commit
 
 Anything in `improved/data/`, `improved/predictions/`, `improved/models/`, the CSVs, or logs. Commit only with the user's OK.
+The zip is in its own commit ("Add data for the Mac handoff") so it can be dropped later. The repo is public, and the user knows the zip is visible.
