@@ -8,15 +8,24 @@ The model (extends draft_model.py's DraftModel; the pro-only versions are unchan
                            + pro-only adjustment (shrunk towards zero by lam_pro; used for pro games only)
   - synergy, counters, triples: the same structure as draft_model.py, learned from both
   - blue-side advantage: separate for solo queue and pro
-  - game weights: continuous recency 0.5^(age_days / half_life) for both, times soloq_weight for solo-queue games
+  - game weights: continuous recency 0.5^(age_days / half_life) for both; solo-queue games also times
+    soloq_weight x patch_decay^(patches between the game's patch and the patch being predicted), so a
+    solo-queue game on the same patch as the pro games counts fully, one a patch older patch_decay times as
+    much, two patches older patch_decay^2, and so on (patch_decay 1.0 = patch makes no difference).
+    The patch being predicted: in the walk-forward, the patches of that month's pro games (known before
+    they are played); in --final, the latest patch in the data.
 
 Walk-forward: each month's pro games are scored by a model trained on pro AND solo-queue games played
 before that month only.
 
 Settings: level, lam_main, lam_int and half_life come from models/draft_model (chosen on 2025 H2).
-soloq_weight, lam_patch, lam_pro and epochs are chosen here on VALIDATION months 2026-01 .. 2026-04
-(2025 H2 has no solo-queue data: Riot keeps one year of match history). TEST months: 2026-05 onwards.
-The smaller test (~6,000 pro games) means differences must be larger to count as real.
+soloq_weight, patch_decay, lam_patch, lam_pro and epochs are chosen here on VALIDATION months 2026-05 .. 2026-07
+(2,932 pro games). TEST months: 2026-08 onwards (3,141 pro games to 2026-12-06).
+Why these months: Riot keeps one year of match history, so solo queue starts 2025-12-14, and the sampled
+players have far fewer games in early 2026 (~1,400 in Dec 2025, 4,000-6,600 a month Jan-Apr). Before May
+2026 there are ~22,000 solo-queue games. (Until 2026-12-15 this was validation 2026-01..04, test 2026-05
+onwards, which never had enough solo-queue data before it.)
+The smaller test (~3,100 pro games) means differences must be larger to count as real.
 
 Compared on the same pro games with: the pro-only rolling draft model (models/draft_rolling/), and the
 same model trained on solo queue ONLY (how much of the draft value is just "this champion is strong
@@ -58,11 +67,13 @@ OUT = os.path.join(HERE, "data", "draft_soloq_preds.csv")
 STACK = os.path.join(HERE, "data", "draft_soloq_stack.csv")     # walk-forward draft value of every pro game from 2019
 STACK_FROM = pd.Period("2019-01", "M")
 FINAL = os.path.join(MODEL_DIR, "draft_soloq_final")
-VAL_MONTHS = [pd.Period(m, "M") for m in ("2026-01", "2026-02", "2026-03", "2026-04")]
-TEST_FROM = pd.Period("2026-05", "M")
+VAL_MONTHS = [pd.Period(m, "M") for m in ("2026-05", "2026-06", "2026-07")]
+TEST_FROM = pd.Period("2026-08", "M")
 MIN_SOLOQ_PER_MONTH = 20000          # solo-queue games needed before the first validation month
 
-SOLOQ_WEIGHT = [0.1, 0.3, 1.0]       # one solo-queue game counts as this many pro games
+SOLOQ_WEIGHT = [0.01, 0.03, 0.1]     # one solo-queue game counts as this many pro games
+                                     # (until 2026-12-15: [0.1, 0.3, 1.0]; 0.1 was chosen, the smallest)
+PATCH_DECAY = [0.1, 0.3, 1.0]        # solo-queue weight x this per patch away from the patch being predicted
 LAM_PATCH = [None, 1e-3, 1e-2]       # per-patch champion adjustments (None = off)
 LAM_PRO = [1e-2, 1e-1]               # L2 on the pro-only adjustment (bigger = pro trusts solo queue more)
 EPOCHS = [1, 2]
@@ -105,7 +116,8 @@ def fit(D, fit_rows, cfg, epochs, seed=0):
     soloq_weight, lam_patch, lam_pro."""
     torch.manual_seed(seed)
     B, R, y = D["B"], D["R"], D["y"]
-    w = recency_weights(D["dates"], cfg["end"], cfg["half_life"]) * np.where(D["pro"], 1.0, cfg["soloq_weight"])
+    w = recency_weights(D["dates"], cfg["end"], cfg["half_life"]) * np.where(
+        D["pro"], 1.0, cfg["soloq_weight"] * patch_factor(D, cfg.get("target_patches"), cfg.get("patch_decay", 1.0)))
     Bm, Rm = dm.mask_unseen(B, R, fit_rows)
     ex = dm.Explicit(Bm, Rm, fit_rows, B.max() + R.max() + 2, D["patch"])
     if cfg["lam_patch"] is None:
@@ -141,6 +153,22 @@ def fit(D, fit_rows, cfg, epochs, seed=0):
     return model
 
 
+def patch_factor(D, target_patches, decay):
+    """Per game: decay ** (patches between its patch and the nearest patch being predicted). Patches are
+    counted in release order over every patch in the data (so 15.24 -> 16.01 is one step). A game whose
+    patch can't be read gets the factor of the farthest patch."""
+    if decay == 1.0 or target_patches is None or len(target_patches) == 0:
+        return np.ones(len(D["patch"]))
+    rank = D["patch_rank"]
+    tr = rank[np.asarray(target_patches)]
+    tr = tr[tr >= 0]
+    if len(tr) == 0:
+        return np.ones(len(D["patch"]))
+    dist = np.abs(rank[D["patch"]][:, None] - tr[None, :]).min(1).astype(float)
+    dist[rank[D["patch"]] < 0] = rank.max() + 1
+    return decay ** dist
+
+
 def predict(model, rows, soloq_only=False, pro_side=None):
     """Pro rows: (draft advantage of blue in log-odds without side, p(blue)).
     soloq_only: the model never saw a pro game, so its pro side term is untrained: p uses pro_side
@@ -165,10 +193,16 @@ def assemble(verbose=True):
         .set_index("gameid")["patch"].reindex(games["gameid"]).fillna("?").to_numpy()
     patch_txt = np.concatenate([pro_patch, sq["patch"].to_numpy()])
     codes, uniques = pd.factorize(patch_txt)
+    def key(p):
+        a, _, b = str(p).partition(".")
+        return (int(a), int(b)) if a.isdigit() and b.isdigit() else None
+    ordered = sorted({key(u) for u in uniques if key(u)})
+    pos = {k: i for i, k in enumerate(ordered)}
+    patch_rank = np.array([pos[key(u)] if key(u) else -1 for u in uniques], np.int64)  # release order; -1 unknown
     n_pro = len(games)
     return {"B": B, "R": R, "vocab": vocab,
             "y": np.concatenate([games["blue_win"].to_numpy(float), sq["blue_win"].to_numpy(float)]),
-            "patch": codes.astype(np.int64), "patch_ids": {p: i for i, p in enumerate(uniques)},
+            "patch": codes.astype(np.int64), "patch_ids": {p: i for i, p in enumerate(uniques)}, "patch_rank": patch_rank,
             "dates": pd.to_datetime(pd.concat([games["date"], sq["date"]], ignore_index=True)),
             "pro": np.r_[np.ones(n_pro, bool), np.zeros(len(sq), bool)],
             "gameid": games["gameid"].to_numpy(), "n_pro": n_pro, "n_sq": len(sq)}
@@ -206,7 +240,7 @@ def run_months(D, months, cfg, epochs, soloq_only=False, label=""):
         if len(rows) == 0 or len(fit_rows) == 0:
             continue
         dm.report_unseen(D["B"], D["R"], fit_rows, rows, D["vocab"], f"{label} {m}")
-        model = fit(D, fit_rows, {**cfg, "end": m.start_time}, epochs)
+        model = fit(D, fit_rows, {**cfg, "end": m.start_time, "target_patches": np.unique(D["patch"][rows])}, epochs)
         d, p = predict(model, rows, soloq_only, pro_side if soloq_only else None)
         out.append(pd.DataFrame({"row": rows, "month": str(m), "draft_blue": d, "p_blue": p}))
     if not out:
@@ -250,18 +284,18 @@ def main():
 
     # 1. choose soloq_weight, lam_patch, lam_pro, epochs on the validation months
     grid = []
-    combos = list(itertools.product(SOLOQ_WEIGHT, LAM_PATCH, LAM_PRO, EPOCHS))
+    combos = list(itertools.product(SOLOQ_WEIGHT, PATCH_DECAY, LAM_PATCH, LAM_PRO, EPOCHS))
     print(f"\nchoosing settings on validation months {VAL_MONTHS[0]}..{VAL_MONTHS[-1]}: {len(combos)} combinations")
-    for i, (sw, lp, lpr, ep) in enumerate(combos, 1):
-        cfg = {**base, "soloq_weight": sw, "lam_patch": lp, "lam_pro": lpr}
+    for i, (sw, pd_, lp, lpr, ep) in enumerate(combos, 1):
+        cfg = {**base, "soloq_weight": sw, "patch_decay": pd_, "lam_patch": lp, "lam_pro": lpr}
         res = run_months(D, VAL_MONTHS, cfg, ep, label="val")
         m = score(D, res)
-        grid.append({"soloq_weight": sw, "lam_patch": lp, "lam_pro": lpr, "epochs": ep,
+        grid.append({"soloq_weight": sw, "patch_decay": pd_, "lam_patch": lp, "lam_pro": lpr, "epochs": ep,
                      "val_log_loss": m["log_loss"], "val_accuracy": m["accuracy"], "n": m["n"]})
         print(f"  [{i}/{len(combos)}] {grid[-1]}  ({time.time() - t0:.0f}s)", flush=True)
     grid = pd.DataFrame(grid).sort_values("val_log_loss")
     best = grid.iloc[0]
-    cfg = {**base, "soloq_weight": float(best["soloq_weight"]),
+    cfg = {**base, "soloq_weight": float(best["soloq_weight"]), "patch_decay": float(best["patch_decay"]),
            "lam_patch": None if pd.isna(best["lam_patch"]) else float(best["lam_patch"]),
            "lam_pro": float(best["lam_pro"])}
     epochs = int(best["epochs"])
@@ -332,6 +366,7 @@ def chosen_settings():
     with open(path, encoding="utf-8") as f:
         s = json.load(f)["settings"]
     cfg = {k: s[k] for k in ("level", "lam_main", "lam_int", "half_life", "soloq_weight", "lam_patch", "lam_pro")}
+    cfg["patch_decay"] = s.get("patch_decay", 1.0)       # models chosen before 2026-12-15 had no patch decay
     return cfg, int(s["epochs"])
 
 
@@ -341,8 +376,11 @@ def train_final(D):
     cfg, epochs = chosen_settings()
     end = D["dates"].max()
     rows = np.arange(len(D["y"]))
+    latest = int(np.argmax(D["patch_rank"]))
+    inv = {i: p for p, i in D["patch_ids"].items()}
+    print(f"\nfinal: solo-queue games weighted towards the latest patch, {inv[latest]} (patch_decay {cfg['patch_decay']})")
     print(f"\nfinal: {D['n_pro']:,} pro + {D['n_sq']:,} solo-queue games up to {end}: {cfg}, {epochs} epoch(s)")
-    model = fit(D, rows, {**cfg, "end": end}, epochs)
+    model = fit(D, rows, {**cfg, "end": end, "target_patches": np.array([latest])}, epochs)
     Bm, Rm, x = model.ctx
     ex = model._ex
     ex.patch = None
@@ -350,7 +388,7 @@ def train_final(D):
     args = (model.strength.num_embeddings, len(ex.pair_keys), len(ex.tri_keys), len(ex.match_keys),
             len(ex.patch_keys), cfg["level"])
     torch.save({"state": model.state_dict(), "args": args, "vocab": D["vocab"], "patch_ids": D["patch_ids"],
-                "cfg": cfg, "epochs": epochs, "trained_to": str(end)}, os.path.join(FINAL, "model.pt"))
+                "cfg": cfg, "epochs": epochs, "trained_to": str(end), "weighted_to_patch": inv[latest]}, os.path.join(FINAL, "model.pt"))
     with open(os.path.join(FINAL, "explicit.pkl"), "wb") as f:
         pickle.dump(ex, f)
     write_info("draft_soloq_final", "FINAL solo-queue + pro draft model on all games (for scoring new games)",
@@ -408,7 +446,7 @@ def smoke(D, base):
         D[k] = D[k][keep]
     D["dates"] = D["dates"].iloc[keep].reset_index(drop=True)
     D["gameid"] = np.array([None] * len(keep))
-    cfg = {**base, "soloq_weight": 0.3, "lam_patch": 1e-3, "lam_pro": 0.1}
+    cfg = {**base, "soloq_weight": 0.03, "patch_decay": 0.3, "lam_patch": 1e-3, "lam_pro": 0.1}
     t = time.time()
     res = run_months(D, [m], cfg, 1, label="smoke")
     so = run_months(D, [m], cfg, 1, soloq_only=True, label="smoke soloq-only")
@@ -417,7 +455,8 @@ def smoke(D, base):
           f"{time.time() - t:.1f}s.")
     # the --final scoring path, on a model fitted here (nothing saved)
     fit_rows = np.where((D["dates"] < m.start_time).to_numpy())[0]
-    model = fit(D, fit_rows, {**cfg, "end": m.start_time}, 1)
+    rows_m = np.where((D["dates"] >= m.start_time).to_numpy() & D["pro"])[0]
+    model = fit(D, fit_rows, {**cfg, "end": m.start_time, "target_patches": np.unique(D["patch"][rows_m])}, 1)
     F = {"model": model, "ex": model._ex, "vocab_index": {t: i for i, t in enumerate(D["vocab"])},
          "patch_ids": D["patch_ids"]}
     rows = np.where((D["dates"] >= m.start_time).to_numpy() & D["pro"])[0][:50]
