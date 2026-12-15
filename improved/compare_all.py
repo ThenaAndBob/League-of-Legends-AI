@@ -143,7 +143,9 @@ def main():
         t[n] = per_game_ll(t["blue_win"].to_numpy(), test_p[n].reindex(ids).to_numpy())
     best = t.groupby("league")[show].mean()
     cnt = t.groupby("league").size()
-    L += ["", "## 3. Per league (test set, log loss; same games for every model)", "",
+    sub = ("the test games every model below scored, including your original approach's runs: "
+           f"{len(ids):,} of the {len(test_p['lgbm']):,} 2026 test games")
+    L += ["", "## 3. Per league (log loss; same games for every model)", "", f"Games: {sub}.", "",
           "Leagues with fewer than 150 test games are noisy: a difference of 0.02 there can be luck.", "",
           "| League | Games | " + " | ".join(show) + " |", "|---|---|" + "---|" * len(show)]
     for lg in cnt.sort_values(ascending=False).index:
@@ -153,7 +155,7 @@ def main():
     L.append(f"| ALL | {len(t):,} | " + " | ".join(f"{t[n].mean():.4f}" for n in show) + " |")
 
     # ---- 4. confident predictions ---------------------------------------------------------
-    L += ["", "## 4. Calibration of confident predictions (test set)", "",
+    L += ["", "## 4. Calibration of confident predictions", "", f"Games: {sub}.", "",
           "For betting, what matters most is whether the model's strong opinions are right: when it says "
           "75%, does that side win about 75% of the time?", "",
           "| Model | Band (prob. for the favourite) | Games | Avg predicted | Actually won |", "|---|---|---|---|---|"]

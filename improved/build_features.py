@@ -29,7 +29,13 @@ OUT_DIR = os.path.join(HERE, "data")
 
 FIRST_YEAR = 2018
 ROLES = ["top", "jng", "mid", "bot", "sup"]
-INTERNATIONAL = {"WLDs", "WLDS", "MSI", "EWC", "FST", "RR", "MSC", "IEM", "ASI", "WC"}      # Oracle's Elixir writes Worlds as "WLDs" (until 2026-12-14 only "WLDS" was listed: Worlds was treated as regional)
+INTERNATIONAL = {"WLDs", "WLDS", "MSI", "EWC", "FST", "RR", "MSC", "IEM", "ASI", "WC",
+                 "DCGI", "WSCI", "AC", "AmCh", "LTA"}
+# Oracle's Elixir writes Worlds as "WLDs" (until 2026-12-14 only "WLDS" was listed: Worlds was treated as regional).
+# Added 2026-12-15 (second referee report), events whose teams all come from other leagues in several regions:
+# DCGI (2026: LCK, LPL, LEC, LCS, CBLOL, VCS teams), WSCI (2026), AC (2026: LCS and CBLOL teams), AmCh (2024) and
+# LTA (the 2025 cross-conference games; LTA N and LTA S stay regional). Not flagged, though their teams also come
+# from several leagues: EMEA Masters (EM, EUM) and other regional cups.
 
 # Elo settings
 ELO_START = 1500.0

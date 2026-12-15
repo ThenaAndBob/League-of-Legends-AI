@@ -176,6 +176,10 @@ def write_info(name, description, files, settings=None, val_metrics=None, sets=N
     try:
         commit = subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True, text=True,
                                 cwd=HERE).stdout.strip()
+        dirty = subprocess.run(["git", "status", "--porcelain", "--untracked-files=no"], capture_output=True,
+                               text=True, cwd=HERE).stdout.strip()
+        if commit and dirty:              # trained with code that differs from the commit
+            commit += " + uncommitted changes"
     except OSError:
         commit = ""
     info = {

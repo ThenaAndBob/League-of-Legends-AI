@@ -75,6 +75,9 @@ def api_key():
     return key
 
 
+FAILED = object()      # Riot.get's 'gave up' result: distinct from None (404)
+
+
 class Riot:
     """Every call goes through one limiter that respects all the key's limits at once."""
 
@@ -100,7 +103,8 @@ class Riot:
             time.sleep(pause)
 
     def get(self, url, params=None):
-        """JSON, or None for 404. Retries on rate limits and server errors; stops on a bad key."""
+        """JSON, None for 404 (not found), or FAILED after 8 attempts (network or server trouble: callers
+        must not treat that as 'not found', so the request is retried on the next run). Stops on a bad key."""
         for attempt in range(8):
             self._wait()
             try:
@@ -126,9 +130,9 @@ class Riot:
                 time.sleep(5 * (attempt + 1))
                 continue
             print(f"  unexpected {r.status_code} for {url}: {r.text[:200]}", flush=True)
-            return None
+            return FAILED
         print(f"  gave up on {url} after 8 attempts", flush=True)
-        return None
+        return FAILED
 
 
 # ------------------------------------------------------------------ champion names ----
@@ -165,6 +169,9 @@ def fetch_players(riot, regions, tiers):
             while True:
                 url = f"https://{region}.api.riotgames.com/lol/league-exp/v4/entries/RANKED_SOLO_5x5/{tier}/I"
                 entries = riot.get(url, {"page": page})
+                if entries is FAILED:
+                    sys.exit(f"{region} {tier} page {page}: gave up after 8 attempts; the old player list is kept. "
+                             "Rerun later.")
                 if not entries:
                     break
                 missing = sum(1 for e in entries if not e.get("puuid"))
@@ -192,6 +199,7 @@ def fetch_ids(riot, regions, days, state):
         path = os.path.join(DATA, f"ids_{region}.txt")
         known = set(read_lines(path))
         new = set()
+        failed = 0
         out = open(path, "a", encoding="utf-8")
         for i, puuid in enumerate(players, 1):
             before = len(new)
@@ -199,6 +207,9 @@ def fetch_ids(riot, regions, days, state):
             while True:
                 ids = riot.get(f"https://{ROUTING[region]}.api.riotgames.com/lol/match/v5/matches/by-puuid/{puuid}/ids",
                                {"startTime": since, "endTime": now, "queue": SOLO_QUEUE, "start": start, "count": 100})
+                if ids is FAILED:
+                    failed += 1
+                    break
                 if not ids:
                     break
                 fresh = [x for x in ids if x not in known and x not in new]
@@ -213,8 +224,13 @@ def fetch_ids(riot, regions, days, state):
             if i % 100 == 0:
                 print(f"  {region}: {i:,}/{len(players):,} players, {len(new):,} new game ids", flush=True)
         out.close()
-        state["ids_until"][region] = now
-        save_state(state)
+        if failed:
+            print(f"{region}: {failed} player(s) had a request that failed after 8 attempts, so their id lists may "
+                  "be incomplete. The 'since' date is NOT moved forward, so the next run asks for those dates again "
+                  "(ids already saved are not added twice).", flush=True)
+        else:
+            state["ids_until"][region] = now
+            save_state(state)
         print(f"{region}: {len(new):,} new game ids (total {len(known) + len(new):,})", flush=True)
 
 
@@ -308,6 +324,9 @@ def fetch_games(riot, regions, max_games):
                 if max_games and saved >= max_games:
                     break
                 m = riot.get(f"https://{ROUTING[region]}.api.riotgames.com/lol/match/v5/matches/{mid}")
+                if m is FAILED:              # not recorded anywhere: fetched again on the next run
+                    reasons["failed after 8 attempts (will retry next run)"] += 1
+                    continue
                 if m is None:
                     row, reason = None, "not found"
                 else:

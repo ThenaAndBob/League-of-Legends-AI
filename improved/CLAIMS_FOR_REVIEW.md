@@ -38,7 +38,8 @@ Original runs (`improved/original_time_split.py`) split by patch instead: test =
 10. "Epoch picked on test" flattered accuracy by 0.1-0.4 points but made log loss worse.
     *A separate review (`improved/REVIEW_NOTES.md`) already says the wording in `results_all.md`
     overstates this. Please confirm.*
-11. Mac retrains match the PC's predictions (`improved/predictions_pc/`) to within 0.0006 log loss.
+11. Mac retrains match the PC's predictions (`improved/predictions_pc/`) to within 0.0007 log loss
+    (corrected 2026-12-15: the largest gap is 0.00066, `lgbm_gold` on test; it was written as 0.0006).
 12. Calibration is good enough for betting (section 4 of `results_all.md`: e.g. 75% predicted -> 74% won).
 
 ## C. Draft
@@ -53,7 +54,8 @@ Original runs (`improved/original_time_split.py`) split by patch instead: test =
     vs 51.6% in the most even fifth; the gain in LightGBM is concentrated there.
     *Concern to check: is the out-of-fold stacking really leak-free (folds are random, not by time:
     a training game's draft value can come from a model trained on LATER games)? Same for the gold chain.*
-17. Explicit 4-, 5- or 10-champion terms can't work: 90,685 distinct drafts in 90,735 games.
+17. Explicit 4-, 5- or 10-champion terms can't work: 90,682 distinct drafts in the 90,732 games used
+    (corrected 2026-12-15: 90,685 in 90,735 counted the rows of `draft_picks.csv`, not the games used).
 
 ## D. Final models and scoring new games
 
@@ -85,3 +87,23 @@ npz is already blue-side); duplicate check counting series instead of games; fir
     LightGBM itself is still trained only to June 2025; only its draft input is refreshed monthly.*
     *Also check: walk-forward draft values for training games come from models trained on fewer, older
     games than the validation/test ones - a train/test mismatch in how good the draft input is.*
+
+
+## G. Corrections after the second referee report (2026-12-15; see `REFEREE_BRIEF_2.md`, `REFEREE_REPORT_2.md`)
+
+- Claim 14: the ladder's fifth step, "neural", was tried and lost (validation 0.6867, test 0.6878).
+- Claim 25: on the 110 Worlds test games, models moved by up to 0.0065 (`mlp_gold`, measured by the referee), not
+  ±0.004 (my table left `mlp_gold` out).
+- Claim 28: `lgbm_draft_final` has 247 rounds (the retrained `lgbm_draft_rolling`'s best iteration), not 263.
+- Claim 29 did not hold: a team name used by two teams resolved silently. `score_game.py` now lists every team
+  that uses the name, prefers the one from the game's league, and says which it took.
+- Claim 33: the running download did not use the sampled order until 2026-12-15 19:33 (the switch-over script
+  could not stop the old processes). Run 1 used 173,084 solo-queue games, not 172,814. "Riot keeps one year" is
+  from `--days 365`, not measured.
+- Claim 36 / pre-draft odds: the pre-draft returns were a matching bug in `odds/match_odds.py`, not a pricing
+  quirk (REFEREE_REPORT_2 R1). Being fixed by the odds session.
+- International events: DCGI, WSCI, AC, AmCh and the 2025 LTA cross-conference games are now flagged
+  international too (`build_features.py`); everything was retrained.
+- `update_daily.sh`: the picks cache now rebuilds itself, the walk-forward draft values are updated
+  (`draft_rolling.py --update`), `train_final_draft.py` stops if a game from 2019 on lacks a draft value, and the
+  solo-queue steps run only with `--soloq`.

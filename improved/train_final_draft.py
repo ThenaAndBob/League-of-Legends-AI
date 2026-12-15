@@ -58,6 +58,11 @@ def save(name, booster, X, games, end, description, ref, extra_settings):
 
 
 def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--soloq", action="store_true",
+                    help="also train lgbm_soloq_final (off by default: solo queue tested no better, 2026-12-15)")
+    soloq = ap.parse_args().soloq
     games = load_games()
     end = games["date"].max()
     w = np.concatenate([recency_weights(games["date"], end)] * 2)
@@ -81,7 +86,9 @@ def main():
     with_draft(games, w, end, ROLLING, n, "lgbm_draft_final",
                "FINAL LightGBM + walk-forward draft value, all games (for betting AFTER champion select); "
                "new games' draft value from models/draft_final")
-    if os.path.exists(SOLOQ):
+    if not soloq:
+        print("lgbm_soloq_final: not trained (pass --soloq; solo queue tested no better than pro-only)")
+    elif os.path.exists(SOLOQ):
         with_draft(games, w, end, SOLOQ, n, "lgbm_soloq_final",
                    "FINAL LightGBM + walk-forward solo-queue + pro draft value, all games (AFTER champion "
                    "select); new games' draft value from models/draft_soloq_final")
@@ -99,6 +106,11 @@ def with_draft(games, w, end, path, n, name, description):
 
     X, y = with_extra(games, extra)
     blank = int(X["draft_t1"].isna().sum() // 2)
+    dates = pd.concat([games["date"]] * 2, ignore_index=True)
+    recent = int((X["draft_t1"].isna() & (dates >= "2019-01-01")).sum() // 2)
+    if recent:
+        sys.exit(f"{name}: {recent:,} games from 2019 on have no draft value in {os.path.basename(path)}: it is "
+                 "out of date. Run draft_rolling.py --update (or draft_soloq.py) first.")
     print(f"{name}: {X.shape[1]} features, {n} rounds; {blank:,} games have no draft value: left blank "
           "(LightGBM treats it as missing)")
     b = lgb.train(PARAMS, lgb.Dataset(X, y, weight=w), num_boost_round=n)

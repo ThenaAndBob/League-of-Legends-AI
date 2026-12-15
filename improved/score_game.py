@@ -75,6 +75,13 @@ def load_aliases():
     return {(k.strip().lower(), n.strip().lower()): o.strip() for k, n, o in a[["kind", "name", "oracle_name"]].to_numpy()}
 
 
+class AmbiguousTeam(Exception):
+    """A team name used by several teams, and the game's league doesn't settle which: the game is refused."""
+
+
+CROSS_LEAGUE = set(bf.INTERNATIONAL) | {"EM", "EUM"}    # events whose teams come from several leagues
+
+
 class Names:
     def __init__(self, names):
         self.n = names
@@ -87,9 +94,27 @@ class Names:
     def _close(self, name, options):
         return difflib.get_close_matches(str(name).lower(), options, n=3, cutoff=0.6)
 
-    def team(self, name):
+    def team(self, name, league=None):
         name = self._alias("team", name)
-        key = self.n["team_by_name"].get(str(name).strip().lower())
+        low = str(name).strip().lower()
+        shared = self.n.get("shared_team_names", {}).get(low)
+        if shared:   # one name, several teams: only the game's league may settle it, otherwise refuse
+            same = [c for c in shared if c[1] == league]
+            listed = "; ".join(f"{tid} ({lg}, last game {d})" for tid, lg, d in shared)
+            if len(same) == 1 and league not in CROSS_LEAGUE:
+                self.problems.append(f"team name '{name}' is used by {len(shared)} teams: {listed}. Took {same[0][0]} "
+                                     "(the only one whose last game was in this game's league)")
+                return same[0][0]
+            why = ("this is a cross-league event" if league in CROSS_LEAGUE else
+                   "none of them played last in this game's league" if not same else
+                   "several of them played last in this game's league")
+            raise AmbiguousTeam(f"team name '{name}' is used by {len(shared)} teams ({listed}) and {why}: "
+                                "type the team id instead of the name, or add an alias to name_aliases.csv")
+        key = self.n["team_by_name"].get(low)
+        split = self.n.get("split_team_names", {}).get(low)
+        if key is not None and split:
+            self.problems.append(f"team '{name}': {split[0]} of its games (last {split[1]}) are stored WITHOUT a team id, "
+                                 "so the history counts them as a separate team; used the games with the id")
         if key is None:
             if name in self.n["known_team_keys"]:              # old games without ids use the name as the key
                 return name
@@ -162,10 +187,13 @@ def build_game(row, names, latest_patch):
     N = Names(names)
     probs = N.problems
     league = N.league(row.get("league"))
-    date = pd.Timestamp(row["date"]) if row.get("date") not in (None, "") and not pd.isna(row.get("date")) \
-        else pd.Timestamp(datetime.now(timezone.utc).replace(tzinfo=None))
+    if row.get("date") not in (None, "") and not pd.isna(row.get("date")):
+        date = pd.Timestamp(row["date"])
+    else:
+        date = pd.Timestamp(datetime.now(timezone.utc).replace(tzinfo=None))
+        probs.append(f"no date given: used now ({date:%Y-%m-%d %H:%M} UTC); days of rest and recency use it")
     patch = norm_patch(row.get("patch"), latest_patch, probs, names.get("patches"))
-    bt, rt = N.team(row["blue_team"]), N.team(row["red_team"])
+    bt, rt = N.team(row["blue_team"], league), N.team(row["red_team"], league)
     picks = {c: N.champion(row.get(c), c) for c in PICK_COLS}
     n_picks = sum(v is not None for v in picks.values())
     if 0 < n_picks < 10:
@@ -385,7 +413,17 @@ def score_rows(rows, saved, source, out_path=OUT):
         print("no games to score")
         return
     names, state = saved["names"], saved["state"]
-    built = [build_game(r, names, names["latest_patch"]) for r in rows]
+    built, kept = [], []
+    for r in rows:
+        try:
+            built.append(build_game(r, names, names["latest_patch"]))
+            kept.append(r)
+        except AmbiguousTeam as e:
+            print(f"\n=== {r.get('blue_team')} (blue) vs {r.get('red_team')} (red) | {r.get('league')}: NOT SCORED\n  ! {e}")
+    rows = kept
+    if not rows:
+        print("no games left to score")
+        return
     feats = pd.concat([features(state, g, info) for g, _, info in built], ignore_index=True)
     complete = np.array([c for _, c, _ in built])
     picks_df = pd.DataFrame([{c: (info["picks"][c] if comp else None) for c in PICK_COLS}
@@ -413,6 +451,11 @@ def score_rows(rows, saved, source, out_path=OUT):
             rec.update({"blue_odds": bo, "red_odds": ro, "book_p_blue": book, "book_margin": ib + ir - 1})
             print(f"  bookmaker: blue {bo:.2f} / red {ro:.2f} -> p(blue) {book:.3f} after removing the "
                   f"{(ib + ir - 1):.1%} margin")
+        elif any(v is not None and not pd.isna(v) and str(v).strip() != "" for v in (row.get("blue_odds"), row.get("red_odds"))):
+            msg = (f"bookmaker odds incomplete or not decimal odds above 1 (blue {row.get('blue_odds')!r}, "
+                   f"red {row.get('red_odds')!r}): no bookmaker line")
+            print(f"  ! {msg}")
+            rec["warnings"] = (rec["warnings"] + " | " if rec["warnings"] else "") + msg
         for m, p in preds.items():
             v = p[i]
             rec[m if m.startswith("draft") else f"p_blue_{m}"] = v

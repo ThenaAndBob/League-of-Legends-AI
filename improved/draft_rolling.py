@@ -11,8 +11,13 @@ Games before 2019 get no draft value (blank: LightGBM treats it as missing).
 Champion-roles a month's model hasn't seen are reported for every month, then treated as unknown.
 
     python3 improved/draft_rolling.py      -> improved/data/draft_rolling_preds.csv, models/draft_rolling/
+    python3 improved/draft_rolling.py --update   only the months that have games without a value yet, plus
+        the latest month already done (it may have gained games); earlier months are kept as they are.
+        For update_daily.sh: without it, games after the last full run had no draft value in the final
+        LightGBMs. Scores are not re-reported.
     python3 improved/train_lgbm_draft.py --rolling
 """
+import argparse
 import json
 import os
 import time
@@ -28,6 +33,9 @@ START = pd.Timestamp("2019-01-01")
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--update", action="store_true")
+    update = ap.parse_args().update
     t0 = time.time()
     with open(os.path.join(MODEL_DIR, "draft_model", "info.json"), encoding="utf-8") as f:
         s = json.load(f)["settings"]
@@ -47,7 +55,20 @@ def main():
     draft = np.full(len(games), np.nan)      # draft advantage of blue (log-odds), side left out
     prob = np.full(len(games), np.nan)       # full draft-only probability (with side), for scoring
     unseen_rows = []
-    for m in sorted(month[dates >= START].unique()):
+    months = sorted(month[dates >= START].unique())
+    by_game_path = os.path.join(MODEL_DIR, "draft_rolling", "draft_by_game.csv")
+    if update:
+        if not os.path.exists(by_game_path):
+            raise SystemExit(f"--update: {by_game_path} not found; run the full draft_rolling.py first")
+        old = pd.read_csv(by_game_path).set_index("gameid").reindex(games["gameid"])
+        draft[:] = old["draft_blue"].to_numpy()
+        prob[:] = old["p_blue"].to_numpy()
+        lacking = set(month[(dates >= START).to_numpy() & np.isnan(draft)])
+        done = [m for m in months if m not in lacking]
+        todo = sorted(lacking | ({done[-1]} if done else set()))
+        print(f"--update: {len(months) - len(todo)} month(s) kept; recomputing {', '.join(map(str, todo)) or 'none'}")
+        months = todo
+    for m in months:
         start = m.start_time
         fit_rows = np.where(dates < start)[0]
         rows = np.where(month == m)[0]
@@ -65,6 +86,20 @@ def main():
               + (f" | unseen champion-roles, treated as unknown, in {affected} games: {shown}"
                  + (" ..." if len(new) > 6 else "") if new else "")
               + f"  ({time.time() - t0:.0f}s)", flush=True)
+
+    if update:
+        keep = np.where(~np.isnan(draft))[0]
+        g = games.loc[keep, "gameid"].to_numpy()
+        pd.concat([pd.DataFrame({"gameid": g, "swap": 0, "draft_t1": draft[keep]}),
+                   pd.DataFrame({"gameid": g, "swap": 1, "draft_t1": -draft[keep]})]).to_csv(OUT, index=False)
+        pd.DataFrame({"gameid": games["gameid"], "month": month.astype(str), "draft_blue": draft, "p_blue": prob}) \
+            .dropna().to_csv(by_game_path, index=False)
+        up = os.path.join(MODEL_DIR, "draft_rolling", "unseen_champion_roles.csv")
+        u = pd.read_csv(up) if os.path.exists(up) else pd.DataFrame(columns=["month", "champion_role", "games"])
+        u = u[~u["month"].astype(str).isin([str(m) for m in months])]       # replace the recomputed months' rows
+        pd.concat([u, pd.DataFrame(unseen_rows, columns=["month", "champion_role", "games"])]).to_csv(up, index=False)
+        print(f"wrote {OUT} and {by_game_path} ({len(keep):,} games); done in {time.time() - t0:.0f}s")
+        return
 
     keep = np.where(~np.isnan(draft))[0]
     g = games.loc[keep, "gameid"].to_numpy()

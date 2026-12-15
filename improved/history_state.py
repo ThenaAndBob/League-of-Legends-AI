@@ -46,6 +46,30 @@ def ambiguous(df, players):
     return set(n[n > 1].index)
 
 
+def shared_team_names(df, teams):
+    """Team names used by more than one team id: name -> [(teamid, league, last date), newest first]."""
+    ref = df[teams & df["teamid"].notna() & df["teamname"].notna()].copy()
+    ref["low"] = ref["teamname"].str.strip().str.lower()
+    last = ref.sort_values("date").groupby(["low", "teamid"]).agg(league=("league", "last"), date=("date", "last"))
+    n = last.groupby(level=0).size()
+    out = {}
+    for low in n[n > 1].index:
+        d = last.loc[low].sort_values("date", ascending=False)
+        out[low] = [(tid, r["league"], str(r["date"].date())) for tid, r in d.iterrows()]
+    return out
+
+
+def split_team_names(df, teams):
+    """Team names that appear both with a team id and in games WITHOUT one (Oracle's Elixir sometimes leaves the
+    id out): the history then keeps two separate teams. name -> (games without id, last such date)."""
+    t = df[teams & df["teamname"].notna()]
+    with_id = set(t.loc[t["teamid"].notna(), "teamname"].str.strip().str.lower())
+    no_id = t[t["teamid"].isna()].assign(low=lambda d: d["teamname"].str.strip().str.lower())
+    no_id = no_id[no_id["low"].isin(with_id)]
+    g = no_id.groupby("low").agg(n=("gameid", "nunique"), last=("date", "max"))
+    return {k: (int(r["n"]), str(r["last"].date())) for k, r in g.iterrows()}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--until", help="only games before this date (YYYY-MM-DD); for testing")
@@ -72,6 +96,8 @@ def main():
         "player_by_name": lookup("playerid", "playername", players),
         "player_by_team_name": team_player_lookup(df, players),
         "ambiguous_player_names": ambiguous(df, players),
+        "shared_team_names": shared_team_names(df, teams),
+        "split_team_names": split_team_names(df, teams),
         "team_name_of_key": dict(zip(df.loc[teams, "teamkey"], df.loc[teams, "teamname"])),
         "known_team_keys": set(df.loc[teams, "teamkey"]),
         "known_player_keys": set(df.loc[players, "playerkey"]),

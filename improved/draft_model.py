@@ -36,6 +36,7 @@ Then, for the step with the best validation score:
 import glob
 import json
 import os
+import sys
 import time
 
 import numpy as np
@@ -64,13 +65,26 @@ torch.set_num_threads(max(1, (os.cpu_count() or 2) - 2))
 
 # ------------------------------------------------------------------- data ----
 def load_picks(games):
-    """blue_top .. red_sup champion names per game, from the raw Oracle's Elixir files (cached)."""
+    """blue_top .. red_sup champion names per game, from the raw Oracle's Elixir files (cached).
+    The cache is rebuilt when any raw file is newer than it, or when it lacks some of the games (until
+    2026-12-15 it was never refreshed, so new games' picks came out as unknown)."""
+    folder = os.path.join(REPO, "oracle_raw")
+    files = sorted(f for f in glob.glob(os.path.join(folder, "20*_LoL_esports_match_data_from_OraclesElixir.csv"))
+                   if int(os.path.basename(f)[:4]) >= 2018)
+    p = None
     if os.path.exists(PICKS_CACHE):
-        p = pd.read_csv(PICKS_CACHE, dtype=str)
-    else:
-        folder = os.path.join(REPO, "oracle_raw")
-        files = sorted(f for f in glob.glob(os.path.join(folder, "20*_LoL_esports_match_data_from_OraclesElixir.csv"))
-                       if int(os.path.basename(f)[:4]) >= 2018)
+        newest = max((os.path.getmtime(f) for f in files), default=0)
+        if newest > os.path.getmtime(PICKS_CACHE):
+            print(f"  picks cache {PICKS_CACHE} is older than the raw files: rebuilding it")
+        else:
+            p = pd.read_csv(PICKS_CACHE, dtype=str)
+            lacking = int((~games["gameid"].isin(p["gameid"])).sum())
+            if lacking:
+                print(f"  picks cache lacks {lacking:,} of the games: rebuilding it")
+                p = None
+    if p is None:
+        if not files:
+            sys.exit(f"no Oracle's Elixir files in {folder}: can't read the champion picks")
         raw = pd.concat([pd.read_csv(f, dtype=str, low_memory=False, usecols=["gameid", "position", "side", "champion"])
                          for f in files], ignore_index=True)
         raw["position"] = raw["position"].str.lower()
