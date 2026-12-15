@@ -8,8 +8,8 @@ A first referee reviewed commit `234a7d1` on 2026-12-14. Its report is `improved
 (problems P1–P8, claims 1–24). This review covers **what was added or changed since then**, and whether the
 first report's problems were dealt with properly.
 
-Repo: `League-of-Legends-AI/`, branch `improvements`, commit `6fa2b09` plus uncommitted changes (see
-"State" below). Read, in this order:
+Repo: `League-of-Legends-AI/`, branch `improvements`, commit `30f0200` plus the uncommitted `improved/odds/`
+(see "State" below). Read, in this order:
 
 1. `improved/REFEREE_REPORT.md`, the first review;
 2. this brief's claims (below);
@@ -34,11 +34,10 @@ Repo: `League-of-Legends-AI/`, branch `improvements`, commit `6fa2b09` plus unco
 
 ## State
 
-- **Committed in `6fa2b09`:** everything below except `improved/odds/` and the latest `draft_soloq.py`
-  change.
-- **Uncommitted:**
-  - `improved/draft_soloq.py`: lower solo-queue weights and patch-distance weighting, claim 34.
-  - `improved/odds/`: built by another session, "btw: Current situation check"; still in progress.
+- **Committed:** everything below except `improved/odds/`. Commit `6fa2b09` has most of it; `30f0200`
+  adds the `draft_soloq.py` changes in claim 34 and this brief.
+- **Uncommitted:** `improved/odds/`, built by another session, "btw: Current situation check"; still in
+  progress.
 - **The first solo-queue run's outputs** are backed up in
   `/private/tmp/claude-501/s/554191774092/scratchpad/soloq_run1/`.
 
@@ -115,7 +114,7 @@ Numbers are log loss on the 2026 test games (lower is better). They are measured
         [−0.0019, +0.0021].
       - Validation: −0.0004 [−0.0019, +0.0012].
       - Solo queue alone: 0.6873, vs 0.6891 for the months' own blue rate.
-    - **Run 2** (uncommitted, may still be running):
+    - **Run 2** (may still be running):
       - Solo-queue weight from {0.01, 0.03, 0.1}.
       - New patch decay from {0.1, 0.3, 1.0}: a solo-queue game's weight × decay^(patches between its
         patch and the patches of the month's pro games).
