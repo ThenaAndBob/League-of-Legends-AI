@@ -25,6 +25,8 @@ a one-feature logistic regression on 2022-01 .. 2025-06 games, scored on 2025 H2
 
     python3 improved/margin_ratings.py            tune, then write data/margin_features.csv
     python3 improved/margin_ratings.py --quick    no tuning: the prototype's settings (for testing)
+    python3 improved/margin_ratings.py --fixed    no tuning: the settings chosen last time (daily update)
+Also saves data/margin_state.pkl: every rating after the last game, so margin_live.py can score new games.
 Raw data: oracle_raw/20*_LoL_esports_match_data_from_OraclesElixir.csv (2018 on); the columns this needs are
 cached in data/margin_inputs.pkl (rebuilt when a raw file is newer).
 """
@@ -48,6 +50,7 @@ REPO = os.path.dirname(HERE)
 RAW = os.path.join(REPO, "oracle_raw")
 CACHE = os.path.join(HERE, "data", "margin_inputs.pkl")
 OUT = os.path.join(HERE, "data", "margin_features.csv")
+STATE = os.path.join(HERE, "data", "margin_state.pkl")
 ROLES = ["top", "jng", "mid", "bot", "sup"]
 COLS = ["gameid", "date", "league", "side", "position", "teamid", "teamname", "playerid", "playername", "result",
         "gamelength", "golddiffat15", "xpdiffat15", "totalgold", "towers", "opp_towers", "dragons", "opp_dragons",
@@ -159,8 +162,9 @@ class Kalman:
         self.r[key] = [m, v, date, date.year]
 
 
-def run_signal(y, bkeys, rkeys, dates, bhome, rhome, params, side_rate=0.002, keep_state=False):
-    """One signal over all games. Returns pre-game (diff, sd) arrays: expected blue margin and its sd."""
+def run_signal(y, bkeys, rkeys, dates, bhome, rhome, params, side_rate=0.002, final=None):
+    """One signal over all games. Returns pre-game (diff, sd) arrays: expected blue margin and its sd.
+    final: a dict to receive the ratings after the last game (team and league-offset Kalman tables)."""
     T = Kalman(params["q"], params["v0"], params["shrink"])
     L = Kalman(LEAGUE["q"], LEAGUE["v0"], 1.0)
     side = 0.0
@@ -190,11 +194,14 @@ def run_signal(y, bkeys, rkeys, dates, bhome, rhome, params, side_rate=0.002, ke
             L.put(bhome[i], ob + wb / S * e, wb * (1 - wb / S), d)
             L.put(rhome[i], orr - wr / S * e, wr * (1 - wr / S), d)
         side += side_rate * (yi - side)
+    if final is not None:
+        final.update(team=T, league=L)
     return diff, sd
 
 
-def run_lanes(lanes, inp, dates, params):
-    """Per role: player lane rating difference (blue player - red player) before each game."""
+def run_lanes(lanes, inp, dates, params, final=None):
+    """Per role: player lane rating difference (blue player - red player) before each game.
+    final: a dict to receive each role's player Kalman table after the last game."""
     out = {}
     for role in ROLES:
         y = lanes[f"lane_{role}"].to_numpy()
@@ -213,20 +220,57 @@ def run_lanes(lanes, inp, dates, params):
             T.put(bk[i], mb + vb / S * e, vb * (1 - vb / S), d)
             T.put(rk[i], mr - vr / S * e, vr * (1 - vr / S), d)
         out[role] = diff
+        if final is not None:
+            final[role] = T
     return out
 
 
-def home_leagues(inp, games):
-    """Each team's home league before each game: the most common league of its last 30 games."""
+def home_league(q):
+    return Counter(q).most_common(1)[0][0] if q else None
+
+
+def home_leagues(inp, games, final=None):
+    """Each team's home league before each game: the most common league of its last 30 games.
+    final: a dict to receive team -> its last 30 leagues after the last game."""
     recent = defaultdict(lambda: deque(maxlen=30))
     bh, rh = [], []
     for bk, rk, lg in zip(inp["bkey"], inp["rkey"], games["league"]):
         for k, out in ((bk, bh), (rk, rh)):
             q = recent[k]
-            out.append(Counter(q).most_common(1)[0][0] if q else None)
+            out.append(home_league(q))
         recent[bk].append(lg)
         recent[rk].append(lg)
+    if final is not None:
+        final.update({k: list(q) for k, q in recent.items()})
     return np.array(bh, dtype=object), np.array(rh, dtype=object)
+
+
+def save_state(path, st):
+    """Kalman tables saved as plain data (no class objects), so the file loads anywhere."""
+    def plain(T):
+        return {"q": T.q, "v0": T.v0, "shrink": T.shrink, "r": T.r}
+    out = dict(st)
+    if "signals" in st:
+        out["signals"] = {k: {"team": plain(v["team"]), "league": plain(v["league"])} for k, v in st["signals"].items()}
+    if "lanes" in st:
+        out["lanes"] = {k: plain(v) for k, v in st["lanes"].items()}
+    with open(path, "wb") as f:
+        pickle.dump(out, f)
+    print(f"saved ratings after the last game -> {path}")
+
+
+def kalman_from(d):
+    T = Kalman(d["q"], d["v0"], d["shrink"])
+    T.r = d["r"]
+    return T
+
+
+def saved_settings(name):
+    path = os.path.join(MODEL_DIR, name, "info.json")
+    if not os.path.exists(path):
+        sys.exit(f"{path} not found: run {name}.py once without --fixed (it tunes the settings)")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)["settings"]["chosen"]
 
 
 # ------------------------------------------------------------------ tuning ----
@@ -248,6 +292,8 @@ def logit_score(x, y, fit, ev):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--fixed", action="store_true",
+                    help="no tuning: the settings chosen last time (models/margin_ratings/info.json); for the daily update")
     a = ap.parse_args()
     t0 = time.time()
     games = load_games()
@@ -256,7 +302,8 @@ def main():
     S, lanes, scale = signal_matrix(inp, games)
     dates = list(games["date"])
     bkeys, rkeys = inp["bkey"].to_numpy(), inp["rkey"].to_numpy()
-    bhome, rhome = home_leagues(inp, games)
+    recent = {}
+    bhome, rhome = home_leagues(inp, games, recent)
     y = games["blue_win"].to_numpy(float)
     fit = ((games["date"] >= TUNE_FROM) & (games["date"] < TRAIN_END)).to_numpy()
     ev = ((games["date"] >= TRAIN_END) & (games["date"] < VAL_END)).to_numpy()
@@ -266,7 +313,10 @@ def main():
 
     combos = [dict(zip(GRID, c)) for c in itertools.product(*GRID.values())]
     chosen, grid_rows = {}, []
-    for sig in SIGNALS + ["lane"]:
+    if a.fixed:
+        chosen = saved_settings("margin_ratings")
+        print(f"settings from the last tuning: {chosen}")
+    for sig in ([] if a.fixed else SIGNALS + ["lane"]):
         if a.quick:
             chosen[sig] = QUICK
             continue
@@ -285,12 +335,13 @@ def main():
               f"({time.time() - t0:.0f}s)", flush=True)
 
     # final features with the chosen settings
-    feats = {}
+    feats, tables, lane_tables = {}, {}, {}
     for sig in SIGNALS:
-        d, s = run_signal(S[sig].to_numpy(), bkeys, rkeys, dates, bhome, rhome, chosen[sig])
+        tables[sig] = {}
+        d, s = run_signal(S[sig].to_numpy(), bkeys, rkeys, dates, bhome, rhome, chosen[sig], final=tables[sig])
         feats[f"margin_{sig}"] = d
         feats[f"margin_{sig}_sd"] = s
-    for role, d in run_lanes(lanes, inp, dates, chosen["lane"]).items():
+    for role, d in run_lanes(lanes, inp, dates, chosen["lane"], final=lane_tables).items():
         feats[f"margin_lane_{role}"] = d
     F = pd.DataFrame(feats)
     sd_cols = [c for c in F if c.endswith("_sd")]
@@ -300,6 +351,9 @@ def main():
     out = pd.concat([F.assign(gameid=games["gameid"], swap=0), swapped.assign(gameid=games["gameid"], swap=1)])
     out[["gameid", "swap"] + list(F.columns)].to_csv(OUT, index=False)
     print(f"wrote {OUT}: {len(games):,} games x {F.shape[1]} features")
+    save_state(STATE, {"kind": "team", "signals": tables, "lanes": lane_tables, "recent": recent,
+                       "chosen": chosen, "columns": list(F.columns), "games": len(games),
+                       "last_game": str(games["date"].max()), "last_gameid": games["gameid"].iloc[-1]})
 
     # how much each feature says on its own (validation, one-feature fits; for information)
     print("\none-feature logistic fits (fit 2022-01..2025-06, scored on 2025 H2):")
@@ -312,7 +366,9 @@ def main():
                "walk-forward; features in data/margin_features.csv",
                {"grid.csv": "validation score of every setting tried, per signal"},
                settings={"chosen": chosen, "league_offsets": LEAGUE, "signal_scale": scale,
-                         "tuned_on": "one-feature logistic fit 2022-01..2025-06, scored on 2025 H2"})
+                         "tuned_on": "one-feature logistic fit 2022-01..2025-06, scored on 2025 H2",
+                         "this_run": "settings reused (--fixed)" if a.fixed else "tuned"},
+               state_file="data/margin_state.pkl: ratings after the last game, for scoring new games (margin_live.py)")
     print(f"done in {time.time() - t0:.0f}s")
 
 

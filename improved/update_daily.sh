@@ -17,11 +17,14 @@
 #                                                                itself when the raw files are newer)
 #  5. walk-forward draft values for the newest month(s)         (draft_rolling.py --update)
 #     with --soloq: solo-queue + pro draft model on all games   (draft_soloq.py --final)
-#  6. final LightGBMs                                           (train_final.py lgbm, train_final_draft.py)
+#  5c. margin ratings up to the latest game, settings kept      (margin_ratings.py --fixed, margin_players.py
+#      --fixed; also save the ratings score_game.py reads for new games)
+#  6. final LightGBMs                                           (train_final.py lgbm, train_final_draft.py,
+#                                                                train_final_margin.py)
 #     train_final_draft.py stops if a game from 2019 on has no draft value (stale walk-forward file)
 #
 # Steps 2 and 6 keep the settings the evaluation chose; they don't re-evaluate anything. Re-run the
-# walk-forward evaluations (draft_rolling.py, draft_soloq.py, train_lgbm_rolling.py, compare_all.py)
+# walk-forward evaluations (draft_rolling.py, draft_soloq.py, train_lgbm_rolling.py, backtest.py, compare_models.py)
 # now and then (monthly, say) to check the models are still as good as their test scores say.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -72,7 +75,11 @@ if [ "$SOLOQ" = 1 ]; then
     step "5b. --soloq: run the full improved/draft_soloq.py once first (it chooses the settings)"; exit 1
   fi
 fi
+step "5c. margin ratings (team and player-following), settings kept"
+python3 -u improved/margin_ratings.py --fixed 2>&1 | grep -vE "^\s+margin_|one-feature" | tee -a "$LOG"
+python3 -u improved/margin_players.py --fixed 2>&1 | tee -a "$LOG"
 step "6. final LightGBMs"
 python3 -u improved/train_final.py lgbm 2>&1 | grep -v "^\[LightGBM\]" | tee -a "$LOG"
 python3 -u improved/train_final_draft.py $SQ_ARG 2>&1 | grep -v "^\[LightGBM\]" | tee -a "$LOG"
+python3 -u improved/train_final_margin.py 2>&1 | grep -v "^\[LightGBM\]" | tee -a "$LOG"
 step "done. Score games with: python3 improved/score_game.py --manual FILE  or  --live [--watch 20]"

@@ -14,6 +14,10 @@ Models:
   lgbm_nodraft_final   no champion information (pre-draft)                       always
   lgbm_final           with the champion features                                picks known
   lgbm_draft_final     with the champion features + the draft model's value      picks known
+  lgbm_nodraft_margin_final  + margin ratings (pre-draft; best measured)         always, once trained
+  lgbm_draft_margin_final    + margin ratings + draft value (best measured)        picks known, once trained
+                       (margin_ratings.py, margin_players.py, train_final_margin.py; tested 2026-12-15:
+                        about 0.011-0.012 lower log loss than lgbm_nodraft / lgbm_draft_rolling)
   lgbm_soloq_final     the same with the solo-queue + pro draft model's value    picks known, once trained
                        (draft_soloq.py, draft_soloq.py --final, train_final_draft.py)
 Optional: blue_odds / red_odds (decimal) in the manual file: the bookmaker's implied probabilities with
@@ -268,7 +272,32 @@ def draft_values(picks, patches):
         return np.load(os.path.join(tmp, "d.npy")), (np.load(sq) if os.path.exists(sq) else None), msgs
 
 
-def predict_all(feats, picks_df, complete, patches):
+def margin_rows(built, names):
+    """Margin-rating features for each game from the ratings after the last saved game (margin_live.py), or
+    None if the states or the margin models are missing (reported, not silent)."""
+    have = [os.path.exists(os.path.join(MODEL_DIR, m, "model.txt"))
+            for m in ("lgbm_nodraft_margin_final", "lgbm_draft_margin_final")]
+    if not any(have):
+        return None, "margin models not trained (train_final_margin.py): margin models skipped"
+    from margin_live import PLAYER_STATE, STATE, MarginLive
+    if not (os.path.exists(STATE) and os.path.exists(PLAYER_STATE)):
+        return None, "margin rating states missing (run margin_ratings.py --fixed and margin_players.py --fixed): margin models skipped"
+    M = MarginLive()
+    rows = []
+    for game, _, info in built:
+        _, _, b, r, bp, rp = game
+        for key, nm in ((b["teamkey"], b["teamname"]), (r["teamkey"], r["teamname"])):
+            if not M.known(key):
+                info["problems"].append(f"team '{nm}' has no margin-rating history: margin models treat it as average")
+        rows.append(M.features(b["teamkey"], r["teamkey"], list(bp["playerkey"]), list(rp["playerkey"]), info["date"]))
+    msg = ""
+    if str(pd.Timestamp(M.last_game)) != str(pd.Timestamp(names["last_game"])):
+        msg = (f"margin ratings go up to {M.last_game} but the history up to {names['last_game']}: rerun "
+               "margin_ratings.py --fixed and margin_players.py --fixed")
+    return pd.DataFrame(rows), msg
+
+
+def predict_all(feats, picks_df, complete, patches, margin=None):
     import lightgbm as lgb
     from train_lgbm_nodraft import no_draft
     out = {}
@@ -280,21 +309,31 @@ def predict_all(feats, picks_df, complete, patches):
             raise SystemExit(f"{path} not found: train it first (see the top of score_game.py)")
         return lgb.Booster(model_file=path)
 
-    def sym(b, extra=None):
+    def sym(b, extra=None, marg=None):
         cols = b.feature_name()
         Xb, _, _ = oriented(feats, False)
         Xr, _, _ = oriented(feats, True)
         if extra is not None:
             Xb = pd.concat([Xb, pd.DataFrame({"draft_t1": extra})], axis=1)
             Xr = pd.concat([Xr, pd.DataFrame({"draft_t1": -extra})], axis=1)
+        if marg is not None:                   # red as team 1: differences flip, uncertainties (_sd) don't
+            flip = marg.copy()
+            dcols = [c for c in flip if not c.endswith("_sd")]
+            flip[dcols] = -flip[dcols]
+            Xb = pd.concat([Xb, marg.reset_index(drop=True)], axis=1)
+            Xr = pd.concat([Xr, flip.reset_index(drop=True)], axis=1)
         return 0.5 * (b.predict(Xb[cols]) + (1 - b.predict(Xr[cols])))
 
     out["lgbm_nodraft_final"] = sym(booster("lgbm_nodraft_final"))
+    if margin is not None and os.path.exists(os.path.join(MODEL_DIR, "lgbm_nodraft_margin_final", "model.txt")):
+        out["lgbm_nodraft_margin_final"] = sym(booster("lgbm_nodraft_margin_final"), marg=margin)
     if complete.any():
         out["lgbm_final"] = np.where(complete, sym(booster("lgbm_final")), np.nan)
         d, d_sq, msgs = draft_values(picks_df, patches)
         out["lgbm_draft_final"] = np.where(complete, sym(booster("lgbm_draft_final"), d), np.nan)
         out["draft_advantage_blue"] = np.where(complete, d, np.nan)
+        if margin is not None and os.path.exists(os.path.join(MODEL_DIR, "lgbm_draft_margin_final", "model.txt")):
+            out["lgbm_draft_margin_final"] = np.where(complete, sym(booster("lgbm_draft_margin_final"), d, margin), np.nan)
         if d_sq is not None and os.path.exists(os.path.join(MODEL_DIR, "lgbm_soloq_final", "model.txt")):
             out["lgbm_soloq_final"] = np.where(complete, sym(booster("lgbm_soloq_final"), d_sq), np.nan)
             out["draft_advantage_blue_soloq"] = np.where(complete, d_sq, np.nan)
@@ -428,7 +467,10 @@ def score_rows(rows, saved, source, out_path=OUT):
     complete = np.array([c for _, c, _ in built])
     picks_df = pd.DataFrame([{c: (info["picks"][c] if comp else None) for c in PICK_COLS}
                              for _, comp, info in built])
-    preds, draft_msgs = predict_all(feats, picks_df, complete, [info["patch"] for _, _, info in built])
+    margin, margin_msg = margin_rows(built, names)
+    preds, draft_msgs = predict_all(feats, picks_df, complete, [info["patch"] for _, _, info in built], margin)
+    if margin_msg:
+        draft_msgs = (draft_msgs + "\n" if draft_msgs else "") + margin_msg
 
     stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     out = []
@@ -462,7 +504,7 @@ def score_rows(rows, saved, source, out_path=OUT):
             if np.isnan(v) or m.startswith("draft"):
                 continue
             edge = f"   model - bookmaker: {v - book:+.3f}" if book is not None else ""
-            print(f"  {m:<20} p(blue) {v:.3f}  p(red) {1 - v:.3f}   fair odds {1 / v:.2f} / {1 / (1 - v):.2f}{edge}")
+            print(f"  {m:<26} p(blue) {v:.3f}  p(red) {1 - v:.3f}   fair odds {1 / v:.2f} / {1 / (1 - v):.2f}{edge}")
         if comp and "draft_advantage_blue" in preds:
             print(f"  draft model: blue's draft advantage {preds['draft_advantage_blue'][i]:+.3f} log-odds"
                   + (f" (solo-queue + pro model: {preds['draft_advantage_blue_soloq'][i]:+.3f})"
