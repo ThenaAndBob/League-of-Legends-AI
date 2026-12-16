@@ -5,6 +5,7 @@ Score upcoming / live pro games in seconds, typed by hand or read from the loles
     python3 improved/score_game.py --manual my_games.csv    games typed by hand (one row per game)
     python3 improved/score_game.py --live                   games live on lolesports right now
     python3 improved/score_game.py --live --watch 20        keep checking every 20 s, score each new game once
+    python3 improved/score_game.py --snapshot DIR --manual f.csv   score from a frozen snapshot (snapshot.py)
 
 Before champion select leave the pick columns empty: only the pre-draft model is used.
 After champion select fill them in: the post-draft models are used too.
@@ -61,6 +62,20 @@ import build_features as bf  # noqa: E402
 from common import MODEL_DIR, PRED_DIR, oriented  # noqa: E402
 
 STATE = os.path.join(HERE, "data", "history_state.pkl")
+DATA_DIR = os.path.join(HERE, "data")          # margin states; both change with --snapshot
+
+
+def use_snapshot(d):
+    """Read states and models from a snapshot folder (snapshot.py) instead of improved/data and models/.
+    The draft child process inherits it through the environment."""
+    global MODEL_DIR, DATA_DIR, STATE
+    import snapshot
+    man = snapshot.verify(d)
+    MODEL_DIR, DATA_DIR = os.path.join(d, "models"), os.path.join(d, "data")
+    STATE = os.path.join(DATA_DIR, "history_state.pkl")
+    os.environ["LOL_SNAPSHOT"] = d
+    print(f"scoring from snapshot {d} (saved {man['saved_at']}, history up to {man['history_last_game']}, "
+          f"code {man['git_commit']})" + (f"; not in it: {man['missing']}" if man["missing"] else ""))
 ALIASES = os.path.join(HERE, "name_aliases.csv")
 OUT = os.path.join(PRED_DIR, "scored_games.csv")
 USER_DIR = os.path.join(HERE, "user_games")
@@ -249,12 +264,19 @@ def draft_child(tmp):
     from draft_final import draft_values, load_draft
     picks = pd.read_pickle(os.path.join(tmp, "picks.pkl"))
     patches = list(pd.read_pickle(os.path.join(tmp, "patches.pkl")))
-    D = load_draft()
+    if os.environ.get("LOL_SNAPSHOT"):
+        global MODEL_DIR
+        MODEL_DIR = os.path.join(os.environ["LOL_SNAPSHOT"], "models")
+    if not os.path.exists(os.path.join(MODEL_DIR, "draft_final", "model.pt")):
+        raise SystemExit(f"{MODEL_DIR}/draft_final/model.pt not found: no post-draft models possible")
+    D = load_draft(os.path.join(MODEL_DIR, "draft_final"))
     msgs = []
     d = draft_values(D, picks, say=msgs.append)
     np.save(os.path.join(tmp, "d.npy"), d)
     if os.path.exists(os.path.join(MODEL_DIR, "draft_soloq_final", "model.pt")):
+        import draft_soloq
         from draft_soloq import final_draft_values, load_final
+        draft_soloq.FINAL = os.path.join(MODEL_DIR, "draft_soloq_final")
         F = load_final()
         np.save(os.path.join(tmp, "d_sq.npy"), final_draft_values(F, picks, patches, say=msgs.append))
     with open(os.path.join(tmp, "msgs.txt"), "w") as f:
@@ -279,10 +301,11 @@ def margin_rows(built, names):
             for m in ("lgbm_nodraft_margin_final", "lgbm_draft_margin_final")]
     if not any(have):
         return None, "margin models not trained (train_final_margin.py): margin models skipped"
-    from margin_live import PLAYER_STATE, STATE, MarginLive
-    if not (os.path.exists(STATE) and os.path.exists(PLAYER_STATE)):
-        return None, "margin rating states missing (run margin_ratings.py --fixed and margin_players.py --fixed): margin models skipped"
-    M = MarginLive()
+    from margin_live import MarginLive
+    ts, ps = os.path.join(DATA_DIR, "margin_state.pkl"), os.path.join(DATA_DIR, "margin_player_state.pkl")
+    if not (os.path.exists(ts) and os.path.exists(ps)):
+        return None, f"margin rating states missing in {DATA_DIR} (run margin_ratings.py --fixed and margin_players.py --fixed): margin models skipped"
+    M = MarginLive(ts, ps)
     rows = []
     for game, _, info in built:
         _, _, b, r, bp, rp = game
@@ -525,7 +548,9 @@ def main():
     ap.add_argument("--manual")
     ap.add_argument("--live", action="store_true")
     ap.add_argument("--watch", type=int, default=0, help="with --live: check again every N seconds")
-    ap.add_argument("--state", default=STATE)
+    ap.add_argument("--state", default=None, help="history state file (default improved/data/history_state.pkl)")
+    ap.add_argument("--snapshot", help="score from a snapshot folder (snapshot.py save DIR): states and models "
+                                       "as they were when it was saved")
     ap.add_argument("--out", default=OUT, help="CSV the scored games are appended to")
     a = ap.parse_args()
     if a.template:
@@ -540,6 +565,11 @@ def main():
         return
     if not (a.manual or a.live):
         ap.error("use --manual FILE, --live or --template")
+    if a.snapshot:
+        if a.state:
+            ap.error("--snapshot already sets the history state; leave out --state")
+        use_snapshot(a.snapshot)
+    a.state = a.state or STATE
     if not os.path.exists(a.state):
         raise SystemExit(f"{a.state} not found: run python3 improved/history_state.py first")
     t0 = time.time()
