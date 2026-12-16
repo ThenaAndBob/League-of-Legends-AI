@@ -107,3 +107,24 @@ npz is already blue-side); duplicate check counting series instead of games; fir
 - `update_daily.sh`: the picks cache now rebuilds itself, the walk-forward draft values are updated
   (`draft_rolling.py --update`), `train_final_draft.py` stops if a game from 2019 on lacks a draft value, and the
   solo-queue steps run only with `--soloq`.
+- Claim 29, later change: since `7a5fe5b`, `score_game.py` takes a shared team name only when the game's league
+  settles which team is meant, and otherwise refuses the game and asks for the team id (the user's decision).
+- Predictions regenerated without `*_v1` copies: the retrain after the international-events fix rewrote
+  `predictions/*.csv` (2026-12-15 19:51-19:57) without keeping the old files. Test log loss moved by at most
+  0.0002-0.0003 (old scores: `results_all.md` at `8a5626c`), so no comparison is affected.
+
+## H. Margin ratings and betting (2026-12-15/16; checked by the referee, no leakage found)
+- Margin ratings (`margin_ratings.py`, `margin_players.py`), measured on the 2026 test set (9,966 games):
+  lgbm_draft_rolling_margin_players 0.5887 vs lgbm_draft_rolling 0.6008, -0.0120 [-0.0148, -0.0091];
+  lgbm_nodraft_margin_players 0.5944 vs lgbm_nodraft 0.6053, -0.0110. Backtest 2022-26 (`backtest/summary.md`):
+  gain every year. Settings tuned on 2025 H2 only; the referee confirmed validation ranks the variants as the
+  test does.
+- Against Pinnacle (`compare_models.md` section 4, measured): at the close, -0.0007 [-0.0084, +0.0076]; at fresh
+  pre-draft prices (20-30 min before) the pre-draft margin model is +0.0062 [-0.0046, +0.0175] (market ahead,
+  not clearly); older pre-draft prices flatter models and are shown separately.
+- Betting on 2026 at the close (measured, a hypothesis for the forward test, not proven: many rules were tried
+  across the reviews): edge > 2%, +6.4% [+0.8%, +11.6%] on 1,747 bets; last-minute closes (after the draft),
+  edge > 5%, +9.0% [+2.1%, +16.5%] on 1,100 bets. The referee found all of the profit on blue-side bets
+  (+10.1% on 1,261 picked blue bets; red bets -3.3%); the market's mean closing p(blue) is 0.519, blue won 0.554.
+- Live use: `margin_live.py` scores new games from the saved ratings (identical to the walk-forward on games
+  with nothing new in between, `--check`); the player and lane ratings need the lineup that actually plays.

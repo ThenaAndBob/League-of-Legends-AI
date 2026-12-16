@@ -220,12 +220,18 @@ def main():
         mm = mm[mm["game_no"].to_numpy() == T.loc[mm.index, "game_in_series"].to_numpy()]
         lines += ["", "## 4. Model minus market on results (negative = the model beat the price)", "",
                   "Same results-based log loss for model and market, on the games that have the price. Close = "
-                  "last price at most 10 minutes before; pre-draft = the price before champion select (the fair "
-                  "test for pre-draft models). Tiers: major, rest (other top + second tier), international.", ""]
-        for col, label in (("close_p_blue", "close"), ("pre_draft_p_blue", "pre-draft")):
+                  "last price at most 10 minutes before; pre-draft = the last price at least 20 minutes before the game "
+                  "(the fair test for pre-draft models), split into fresh (20-30 minutes before) and older prices "
+                  "(over 30 minutes; the market knew less then, which flatters the model). Tiers: major, rest (other top + second tier), international.", ""]
+        for col, label in (("close_p_blue", "close"), ("pre_draft_p_blue", "pre-draft, fresh (20-30 min before)"),
+                           ("pre_draft_p_blue", "pre-draft, older (over 30 min before)")):
             g = mm[mm[col].notna()]
             if col == "close_p_blue":
                 g = g[g["close_minutes_before"] <= 10]
+            elif "fresh" in label:
+                g = g[g["pre_draft_minutes_before"] <= 30]
+            else:
+                g = g[g["pre_draft_minutes_before"] > 30]
             Tg = T.loc[g.index]
             tiers = np.where(Tg["tier"] == "major", "major", np.where(Tg["tier"] == "international",
                                                                       "international", "rest"))
